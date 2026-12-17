@@ -7,4 +7,4 @@ The checked-in interface of the runtime. Two parts, both reviewed with any chang
    conformance suite replays against both daemons.
 2. `include/rvd.h`: the C ABI other programs link (the Qt manager does not; it speaks the socket).
 
-Not written yet.
+`protocol.md` has the transport, versions, errors and the first operations; `include/rvd.h` has only the interface version.
