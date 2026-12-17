@@ -1,0 +1,102 @@
+#define _GNU_SOURCE
+
+#include "rvd_server.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static int failures;
+
+static void pause_briefly(void)
+{
+    struct timespec tick = {0, 20 * 1000 * 1000};
+    nanosleep(&tick, NULL);
+}
+
+/* Sends one request line and returns the reply line (without its newline) in `reply`. */
+static int exchange(const char *path, const char *request, char *reply, size_t capacity)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un address;
+    memset(&address, 0, sizeof address);
+    address.sun_family = AF_UNIX;
+    strcpy(address.sun_path, path);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&address, sizeof address) != 0) {
+        return -1;
+    }
+    size_t length = strlen(request);
+    if (write(fd, request, length) != (ssize_t)length || write(fd, "\n", 1) != 1) {
+        close(fd);
+        return -1;
+    }
+    size_t used = 0;
+    for (;;) {
+        char c;
+        ssize_t got = read(fd, &c, 1);
+        if (got <= 0 || c == '\n' || used + 1 >= capacity) {
+            break;
+        }
+        reply[used++] = c;
+    }
+    reply[used] = '\0';
+    close(fd);
+    return (int)used;
+}
+
+static void expect(const char *path, const char *request, const char *wanted)
+{
+    char reply[512];
+    if (exchange(path, request, reply, sizeof reply) < 0 || strcmp(reply, wanted) != 0) {
+        fprintf(stderr, "request \"%s\": got \"%s\", wanted \"%s\"\n", request, reply, wanted);
+        failures++;
+    }
+}
+
+int main(void)
+{
+    char path[108];
+    snprintf(path, sizeof path, "/tmp/rvd-test-%ld.sock", (long)getpid());
+    const char *kinds = "{\"protocol\":2,\"compartmentKinds\":[\"ROOTLESS_PODMAN\",\"LIBVIRT_QEMU_SESSION\",\"INTEGRATED_CONTAINER\"]}";
+
+    pid_t child = fork();
+    if (child == 0) {
+        _exit(rvd_serve(path, 5) == 0 ? 0 : 1);
+    }
+    struct stat info;
+    for (int waited = 0; waited < 250 && stat(path, &info) != 0; waited++) {
+        pause_briefly();
+    }
+    if (stat(path, &info) != 0) {
+        fprintf(stderr, "the daemon never created its socket\n");
+        return 1;
+    }
+    if ((info.st_mode & 0777) != 0600) {
+        fprintf(stderr, "the socket is not private to its user\n");
+        failures++;
+    }
+
+    expect(path, "daemon-capabilities", kinds);
+    expect(path, "@proto=2 daemon-capabilities", kinds);
+    expect(path, "@proto=9 daemon-capabilities", "{\"error\":\"The request could not be read.\"}");
+    expect(path, "compartments", "{\"error\":\"This command is not available in the native runtime yet.\"}");
+
+    /* A request longer than the limit is refused, never answered as if it were shorter. */
+    char longest[400];
+    memset(longest, 'a', sizeof longest - 1);
+    longest[sizeof longest - 1] = '\0';
+    expect(path, longest, "{\"error\":\"The request could not be read.\"}");
+
+    int status = 0;
+    waitpid(child, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "the daemon did not stop cleanly\n");
+        failures++;
+    }
+    return failures == 0 ? 0 : 1;
+}
