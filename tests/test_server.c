@@ -66,7 +66,7 @@ int main(void)
 
     pid_t child = fork();
     if (child == 0) {
-        _exit(rvd_serve(path, 5) == 0 ? 0 : 1);
+        _exit(rvd_serve(path, 6) == 0 ? 0 : 1);
     }
     struct stat info;
     for (int waited = 0; waited < 250 && stat(path, &info) != 0; waited++) {
@@ -85,6 +85,8 @@ int main(void)
     expect(path, "@proto=2 daemon-capabilities", kinds);
     expect(path, "@proto=9 daemon-capabilities", "{\"error\":\"The request could not be read.\"}");
     expect(path, "compartments", "{\"error\":\"This command is not available in the native runtime yet.\"}");
+
+    expect(path, "compartment-start abc", "{\"error\":\"This caller is not allowed to do that.\"}");
 
     /* A request longer than the limit is refused, never answered as if it were shorter. */
     char longest[400];

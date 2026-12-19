@@ -2,10 +2,13 @@
 
 #include "rvd_server.h"
 
+#include "rvd_caller.h"
+#include "rvd_policy.h"
 #include "rvd_reply.h"
 #include "rvd_request.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <poll.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -79,7 +82,9 @@ static int error_reply(char *buf, size_t capacity)
     return (int)sizeof text - 1;
 }
 
-static void answer(int fd)
+static const char DENIED[] = "{\"error\":\"This caller is not allowed to do that.\"}";
+
+static void answer(int fd, rvd_class klass, const rvd_caller *caller)
 {
     char line[RVD_MAX_REQUEST + 1];
     char reply[REPLY_LIMIT + 2];
@@ -89,9 +94,19 @@ static void answer(int fd)
     if (length < 0 || rvd_parse_request(line, &request) != 0) {
         body = error_reply(reply, sizeof reply);
     } else {
-        body = rvd_reply(&request, reply, REPLY_LIMIT);
-        if (body < 0) {
-            body = error_reply(reply, sizeof reply);
+        rvd_decision decision = rvd_decide(klass, request.command);
+        char audit[160];
+        if (rvd_audit_line(decision, caller, klass, request.command, audit, sizeof audit) > 0) {
+            fprintf(stderr, "rainbow-virt-daemon: %s\n", audit);
+        }
+        if (decision == RVD_DENY) {
+            memcpy(reply, DENIED, sizeof DENIED);
+            body = (int)sizeof DENIED - 1;
+        } else {
+            body = rvd_reply(&request, reply, REPLY_LIMIT);
+            if (body < 0) {
+                body = error_reply(reply, sizeof reply);
+            }
         }
     }
     reply[body] = '\n';
@@ -128,8 +143,10 @@ int rvd_serve(const char *path, int max_requests)
             }
             break;
         }
-        if (same_user(peer)) {
-            answer(peer);
+        rvd_caller caller;
+        if (same_user(peer) && rvd_caller_read(peer, &caller) == 0) {
+            /* The trust list is empty until the package names the Environment Manager: every program is read only. */
+            answer(peer, rvd_classify(&caller, NULL, 0), &caller);
         }
         close(peer);
         served++;
