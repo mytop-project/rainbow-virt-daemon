@@ -1,0 +1,72 @@
+"""Replay the discovery contract over the shipped Unix socket entry point."""
+import json
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def exchange(path, command):
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.settimeout(2)
+        peer.connect(path)
+        peer.sendall(command.encode() + b"\n")
+        with peer.makefile("rb") as stream:
+            line = stream.readline(16385)
+            assert line.endswith(b"\n") and len(line) <= 16384
+            return json.loads(line)
+
+
+def check(path):
+    hello = exchange(path, "hello")
+    assert hello["callerClass"] == "unknown"
+    assert hello["protocol"] == 2 and hello["schemaVersion"] == 1
+    assert sorted(hello["operations"]) == ["daemon-capabilities", "hello", "provider-capabilities"]
+    catalog = exchange(path, "provider-capabilities")
+    assert catalog["schemaVersion"] == 1
+    rows = catalog["providers"]
+    assert len(rows) == 9
+    assert {row["id"]: row["isolationModel"] for row in rows} == {
+        "podman-rootless": "shared-kernel", "podman-rootless-service-user": "shared-kernel",
+        "podman-system": "shared-kernel", "distrobox": "host-integrated",
+        "libvirt-session": "guest-vm", "libvirt-system": "guest-vm",
+        "qemu": "guest-vm", "xen": "guest-vm", "remote": "unspecified",
+    }
+    for row in rows:
+        assert row["availability"] == "unsupported" and row["status"] is False and row["actions"] == []
+    for op in hello["operations"]:
+        expected = exchange(path, op)
+        assert "error" not in expected
+        for version in (1, 2):
+            assert exchange(path, f"@proto={version} {op}") == expected
+    codes = hello["errorCodes"]
+    for command, code in [
+        ("@proto=3 hello", "INVALID_REQUEST"), ("hello\0shell", "INVALID_REQUEST"),
+        ("hello shell", "PERMISSION_DENIED"), ("compartment-start abc", "PERMISSION_DENIED"),
+        ("x" * 224, "PERMISSION_DENIED"), ("x" * 225, "INVALID_REQUEST"),
+        ("compartments", "UNSUPPORTED_OPERATION"),
+    ]:
+        assert exchange(path, command) == {"error": codes[code]}
+    trusted, providers, action = map(json.loads, subprocess.check_output([sys.argv[2]]).splitlines())
+    assert trusted == dict(hello, callerClass="shell")
+    assert providers == catalog
+    assert action == {"error": codes["UNSUPPORTED_OPERATION"]}
+
+
+with tempfile.TemporaryDirectory() as directory:
+    path = directory + "/agent.sock"
+    with subprocess.Popen([sys.argv[1], "--listen", path], stderr=subprocess.PIPE) as daemon:
+        try:
+            for _ in range(100):
+                try:
+                    exchange(path, "hello")
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    time.sleep(.02)
+            check(path)
+        finally:
+            daemon.terminate()
+            audit = daemon.communicate(timeout=2)[1]
+        assert b"class=unknown command=hello" in audit
+        assert b"class=unknown command=provider-capabilities" in audit

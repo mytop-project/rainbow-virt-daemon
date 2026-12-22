@@ -17,3 +17,10 @@ foreach(name version request policy server)
     target_link_libraries(test_${name} rvd)
     add_test(NAME ${name} COMMAND test_${name})
 endforeach()
+
+add_executable(discovery_fixture tests/discovery_fixture.c)
+target_link_libraries(discovery_fixture rvd)
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME discovery COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/discovery.py
+         $<TARGET_FILE:rainbow-virt-daemon> $<TARGET_FILE:discovery_fixture>)
+set_tests_properties(discovery PROPERTIES TIMEOUT 15)

@@ -19,6 +19,9 @@ rvd_decision rvd_decide(rvd_class klass, const char *command)
         return RVD_ALLOW;
     }
     if (klass == RVD_CLASS_UNKNOWN) {
+        if (strcmp(command, "hello") == 0 || strcmp(command, "provider-capabilities") == 0) {
+            return RVD_ALLOW;
+        }
         for (size_t i = 0; i < sizeof READ_ONLY / sizeof READ_ONLY[0]; i++) {
             if (first_word_is(command, READ_ONLY[i])) {
                 return RVD_ALLOW;

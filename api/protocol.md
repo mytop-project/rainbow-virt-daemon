@@ -77,3 +77,27 @@ recorded from the Kotlin daemon in the conformance suite before it is implemente
 Everything after step 1: `desktop-capabilities`, `desktop-snapshot`, `desktop-isolation`, `desktop-validate`, lifecycle
 (`compartment-start`, `-stop`, `-pause`, `-resume`, `-metrics`, `-events`, `-console`, `-display`, `-capabilities`,
 `-execution-current`), and create, define, delete and enroll. They are specified when their step starts.
+
+## Native discovery extensions (schemaVersion 1)
+
+Both commands take no arguments and work with either line version. A legacy daemon
+may return an error. In that case assume no additional capabilities.
+
+- `hello` reports the maximum `protocol`, `callerClass` (unknown or shell), and
+  `operations`, an unordered list of implemented command names permitted to this
+  peer. Each connection gets a fresh policy check. No client-supplied class is accepted.
+  The packaged trust list is empty, so today all socket clients are unknown.
+- `errorCodes` in hello maps stable keys to the exact legacy error strings. Match
+  the single `error` value by equality against this dictionary. INVALID_REQUEST
+  covers framing, read and parse failures, PERMISSION_DENIED takes precedence
+  over implementation checks, and UNSUPPORTED_OPERATION means no handler matched
+  an allowed request. Treat unmatched errors as failures. No extra fields are
+  added to legacy errors.
+- `provider-capabilities` returns `schemaVersion` and an unordered `providers`
+  array. Each unique `id` identifies a backend and scope. `isolationModel` describes
+  architecture only (shared-kernel, host-integrated, guest-vm or unspecified).
+  No isolation guarantee or host probe is implied. `availability` is unsupported
+  for all current entries because the native daemon lacks adapters. `status`
+  means status query support and `actions` lists callable action names. Both
+  are disabled today. Treat unknown values as unavailable. The legacy kind
+  list remains a vocabulary and does not indicate runtime support.

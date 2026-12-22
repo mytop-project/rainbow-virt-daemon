@@ -38,7 +38,7 @@ static int read_line(int fd, char *line)
             line[length] = '\0';
             return length;
         }
-        if (length >= RVD_MAX_REQUEST) {
+        if (c == 0 || length >= RVD_MAX_REQUEST) {
             return -1;
         }
         line[length++] = c;
@@ -74,7 +74,7 @@ static int same_user(int fd)
 
 static int error_reply(char *buf, size_t capacity)
 {
-    static const char text[] = "{\"error\":\"The request could not be read.\"}";
+    static const char text[] = "{\"error\":\"" RVD_INVALID "\"}";
     if (capacity < sizeof text) {
         return 0;
     }
@@ -82,7 +82,7 @@ static int error_reply(char *buf, size_t capacity)
     return (int)sizeof text - 1;
 }
 
-static const char DENIED[] = "{\"error\":\"This caller is not allowed to do that.\"}";
+static const char DENIED[] = "{\"error\":\"" RVD_DENIED "\"}";
 
 static void answer(int fd, rvd_class klass, const rvd_caller *caller)
 {
@@ -103,7 +103,7 @@ static void answer(int fd, rvd_class klass, const rvd_caller *caller)
             memcpy(reply, DENIED, sizeof DENIED);
             body = (int)sizeof DENIED - 1;
         } else {
-            body = rvd_reply(&request, reply, REPLY_LIMIT);
+            body = rvd_reply(&request, klass, reply, REPLY_LIMIT);
             if (body < 0) {
                 body = error_reply(reply, sizeof reply);
             }
