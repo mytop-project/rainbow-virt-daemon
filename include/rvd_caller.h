@@ -19,7 +19,7 @@ typedef struct {
 } rvd_caller;
 
 /* One entry of the trust list: a program counts as `class` only when its executable is exactly `exe` AND its cgroup path
- * starts with `cgroup_prefix` (the scope the compositor started it in). Both must match. */
+ * matches the named scope or a descendant at a slash boundary. A trailing slash requires a descendant. */
 typedef struct {
     const char *exe;
     const char *cgroup_prefix;

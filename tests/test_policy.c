@@ -36,6 +36,13 @@ int main(void)
     /* both the packaged executable and the compositor's scope are needed */
     rvd_caller good = caller("/usr/libexec/lavender/environment-manager", "/user.slice/lavender-shell.scope/em");
     check(rvd_classify(&good, rules, count) == RVD_CLASS_SHELL, "packaged program in its scope is trusted");
+    rvd_caller exact = caller(good.exe, rules[0].cgroup_prefix);
+    check(rvd_classify(&exact, rules, count) == RVD_CLASS_SHELL, "the scope itself is trusted");
+    rvd_caller sibling = caller(good.exe, "/user.slice/lavender-shell.scope-other/em");
+    check(rvd_classify(&sibling, rules, count) == RVD_CLASS_UNKNOWN, "a sibling sharing the scope name prefix is untrusted");
+    const rvd_trust_rule subtree = {good.exe, "/user.slice/lavender-shell.scope/", RVD_CLASS_SHELL};
+    check(rvd_classify(&good, &subtree, 1) == RVD_CLASS_SHELL, "a trailing slash matches children");
+    check(rvd_classify(&exact, &subtree, 1) == RVD_CLASS_UNKNOWN, "a trailing slash excludes the parent");
     rvd_caller wrong_scope = caller("/usr/libexec/lavender/environment-manager", "/user.slice/app-other.scope");
     check(rvd_classify(&wrong_scope, rules, count) == RVD_CLASS_UNKNOWN, "right program in another scope is not trusted");
     rvd_caller wrong_exe = caller("/home/u/evil", "/user.slice/lavender-shell.scope/em");

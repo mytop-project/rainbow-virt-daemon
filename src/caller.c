@@ -103,7 +103,9 @@ rvd_class rvd_classify(const rvd_caller *caller, const rvd_trust_rule *rules, si
         if (prefix == 0) {
             continue; /* an empty prefix would match everything: a rule must name a scope */
         }
-        if (strcmp(caller->exe, rules[i].exe) == 0 && strncmp(caller->cgroup, rules[i].cgroup_prefix, prefix) == 0) {
+        if (strcmp(caller->exe, rules[i].exe) == 0 && strncmp(caller->cgroup, rules[i].cgroup_prefix, prefix) == 0 &&
+            (rules[i].cgroup_prefix[prefix - 1] == '/' || caller->cgroup[prefix] == '\0' ||
+             caller->cgroup[prefix] == '/')) {
             return rules[i].klass;
         }
     }
