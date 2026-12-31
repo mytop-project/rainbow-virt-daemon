@@ -69,6 +69,9 @@ void rvd_observe_vm(const char *uri, const char *uuid, const char *expected, rvd
 /* The execution ID of the active domain and its domain ID, or "" and 0. */
 void rvd_vm_execution(const char *uri, const char *uuid, char execution[65], int *domain_id);
 
+/* Ends the current activation's execution ID, after the daemon stopped the domain. */
+void rvd_vm_forget_execution(const char *uri, const char *uuid);
+
 /* Writes the compartment-vm-config reply for the persistent definition. Returns its length or -1. */
 int rvd_vm_config(const char *uri, const char *compartment_id, const char *uuid, char *buf, size_t capacity);
 

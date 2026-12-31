@@ -3,6 +3,7 @@
 #include "rvd_compat.h"
 #include "rvd_hostinfo.h"
 #include "rvd_inventory.h"
+#include "rvd_lifecycle.h"
 #include "rvd_observe.h"
 #include "rvd_providers.h"
 
@@ -452,9 +453,12 @@ static void journal_add(const char *id, const char *name, const char *kind, cons
     }
 }
 
+
 void rvd_compat_record_failure(const char *id, const char *name, const char *message)
 {
+    pthread_mutex_lock(&overview_lock);
     journal_add(id, name, "OPERATION_FAILED", NULL, NULL, message);
+    pthread_mutex_unlock(&overview_lock);
 }
 
 typedef struct {
@@ -661,20 +665,260 @@ static void observe(const rvd_compartment *c, const char *expected, rvd_observat
 static void inspect_compartment(const rvd_compartment *c, output *out)
 {
     rvd_observation obs;
+    if (rvd_operation_begin(c->instance) != 0) {
+        const char *busy = is_podman(c->kind) ? "A Podman operation is already running. Try again after it completes"
+                                              : "A libvirt QEMU operation is already running. Try again after it completes";
+        lifecycle_failed(out, busy, -1);
+        rvd_compat_record_failure(c->id, c->name, busy);
+        return;
+    }
     if (is_podman(c->kind)) {
         rvd_observe_podman(c->instance, &obs); /* an integrated container's lifecycle is plain Podman's */
     } else {
         rvd_observe_vm(libvirt_uri(c->kind), c->instance, NULL, &obs);
     }
+    rvd_operation_end(c->instance);
     if (obs.reply == RVD_OBS_UNAVAILABLE) {
         put(out, "{\"type\":\"unavailable\",\"reason\":");
         put_string(out, obs.reason);
         put(out, "}");
+        rvd_compat_record_failure(c->id, c->name, obs.reason);
     } else if (obs.reply == RVD_OBS_FAILED) {
         lifecycle_failed(out, obs.reason, obs.code);
+        rvd_compat_record_failure(c->id, c->name, obs.reason);
     } else {
         put(out, "{\"type\":\"completed\",\"operation\":\"inspect\",\"containerId\":\"%s\",\"state\":\"%s\"}",
             c->instance, obs.state);
+    }
+}
+
+/* ----- acting on a workload (Kotlin compartmentLifecycle, RootlessPodman, LibvirtQemuSession) ----- */
+
+static int compare_names(const void *a, const void *b)
+{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static int guarantee_required(const rvd_compartment *c, int guarantee);
+
+/* Writes a lifecycle reply, recording a failure in the desktop journal as the Kotlin daemon did. */
+static void lifecycle_reply(const rvd_compartment *c, output *out, rvd_lifecycle_kind kind, int code, const char *reason)
+{
+    if (kind == RVD_LIFECYCLE_FAILED) {
+        lifecycle_failed(out, reason, code);
+    } else {
+        put(out, "{\"type\":\"unavailable\",\"reason\":");
+        put_string(out, reason);
+        put(out, "}");
+    }
+    rvd_compat_record_failure(c->id, c->name, reason);
+}
+
+static void completed(output *out, const char *operation, const char *instance, const char *state)
+{
+    put(out, "{\"type\":\"completed\",\"operation\":\"%s\",\"containerId\":\"%s\",\"state\":", operation, instance);
+    if (state != NULL) {
+        put(out, "\"%s\"}", state);
+    } else {
+        put(out, "null}");
+    }
+}
+
+static int begin_operation(const rvd_compartment *c, output *out)
+{
+    if (rvd_operation_begin(c->instance) == 0) {
+        return 0;
+    }
+    lifecycle_reply(c, out, RVD_LIFECYCLE_FAILED, -1,
+                    is_podman(c->kind) ? "A Podman operation is already running. Try again after it completes"
+                                       : "A libvirt QEMU operation is already running. Try again after it completes");
+    return -1;
+}
+
+static void podman_action(const rvd_compartment *c, const char *operation, output *out)
+{
+    if (begin_operation(c, out) != 0) {
+        return;
+    }
+    rvd_lifecycle_reply r;
+    rvd_podman_action(c->instance, operation, &r);
+    rvd_operation_end(c->instance);
+    if (r.kind == RVD_LIFECYCLE_COMPLETED) {
+        completed(out, operation, c->instance, NULL);
+    } else {
+        lifecycle_reply(c, out, r.kind, r.code, r.reason);
+    }
+}
+
+/* Kotlin failureWithReason: the provider's own words when it gave them. */
+static void with_reason(char *buf, size_t size, const char *prefix, const char *text, const char *fallback)
+{
+    if (text == NULL || text[0] == '\0') {
+        snprintf(buf, size, "%s", fallback);
+        return;
+    }
+    char cleaned[256];
+    size_t o = 0;
+    for (size_t i = 0; text[i] && o < 200; i++) {
+        if ((unsigned char)text[i] >= 0x20 && text[i] != 0x7f) {
+            cleaned[o++] = text[i];
+        }
+    }
+    cleaned[o] = '\0';
+    char *start = cleaned;
+    while (*start == ' ' || *start == '\t') {
+        start++;
+    }
+    size_t n = strlen(start);
+    while (n > 0 && (start[n - 1] == ' ' || start[n - 1] == '\t' || start[n - 1] == '.')) {
+        n--;
+    }
+    if (n == 0 && start[0] == '\0') {
+        snprintf(buf, size, "%s", fallback);
+        return;
+    }
+    snprintf(buf, size, "%s: %.*s.", prefix, (int)n, start);
+}
+
+#define EXECUTION_CHANGED_EXIT 84
+
+/* Kotlin activationFailure: a start or resume that libvirt refused. */
+static void activation_failure(const rvd_compartment *c, int code, const char *text, output *out)
+{
+    const char *unavailable = NULL;
+    switch (code) {
+    case 77:
+        unavailable = "Unmet guarantee: SEPARATE_KERNEL. The enrolled domain lacks verified full-system QEMU or KVM "
+                      "configuration.";
+        break;
+    case 78:
+        unavailable = "Unmet guarantee: MEDIATED_FILES. The enrolled VM directly maps a host directory outside Mytop file "
+                      "mediation.";
+        break;
+    case 79:
+        unavailable = "Unmet guarantee: MEDIATED_FILES. Mytop has no verified file mediation for the enrolled VM.";
+        break;
+    case 80:
+        unavailable = "Unmet guarantee: MEDIATED_FILES. The enrolled VM uses an external filesystem service outside "
+                      "verified Mytop file mediation.";
+        break;
+    case 81:
+        unavailable = "The enrolled VM is no longer paused or suspended. Refresh its status.";
+        break;
+    default:
+        break;
+    }
+    if (unavailable != NULL) {
+        lifecycle_reply(c, out, RVD_LIFECYCLE_UNAVAILABLE, -1, unavailable);
+        return;
+    }
+    char reason[600];
+    with_reason(reason, sizeof reason, "Libvirt could not start the VM", text,
+                "Libvirt could not activate the enrolled VM. Check the service log and refresh its state.");
+    lifecycle_reply(c, out, RVD_LIFECYCLE_FAILED, code, reason);
+}
+
+static const char *connection_hint(rvd_kind kind)
+{
+    return kind == RVD_KIND_LIBVIRT_QEMU_SYSTEM
+               ? "Check that python3-libvirt is installed and that libvirt's own authorization lets this user open "
+                 "qemu:///system (polkit, or membership of the group that owns /run/libvirt/libvirt-sock). Nothing is run "
+                 "as root for you."
+               : "Check that python3-libvirt is installed and the service user can open qemu:///session.";
+}
+
+/* A VM operation that is not bound to an execution. */
+static void vm_action(const rvd_compartment *c, const char *operation, int kernel, int files, output *out)
+{
+    if (begin_operation(c, out) != 0) {
+        return;
+    }
+    char text[256];
+    const char *uri = libvirt_uri(c->kind);
+    int code = rvd_vm_action(uri, c->instance, operation, kernel, files, -1, text, sizeof text);
+    rvd_operation_end(c->instance);
+    if (code == 0) {
+        int stop = strcmp(operation, "stop") == 0;
+        if (stop) {
+            rvd_vm_forget_execution(uri, c->instance);
+        }
+        completed(out, operation, c->instance, stop ? "shutoff" : NULL);
+        return;
+    }
+    const char *message = code == 85 ? text : NULL;
+    char reason[600];
+    if (strcmp(operation, "start") == 0 || strcmp(operation, "resume") == 0) {
+        activation_failure(c, code, message, out);
+    } else if (strcmp(operation, "pause") == 0) {
+        if (code == 82) {
+            lifecycle_reply(c, out, RVD_LIFECYCLE_UNAVAILABLE, -1, "The enrolled VM is no longer running. Refresh its status.");
+        } else {
+            with_reason(reason, sizeof reason, "Libvirt could not pause the VM", message,
+                        "Libvirt could not pause the enrolled VM. Check the service log and refresh its state.");
+            lifecycle_reply(c, out, RVD_LIFECYCLE_FAILED, code, reason);
+        }
+    } else if (code == 87) {
+        lifecycle_reply(c, out, RVD_LIFECYCLE_FAILED, -1,
+                        "Shutdown was requested, but the VM did not confirm it stopped. Refresh its status.");
+    } else if (code == 86) {
+        lifecycle_reply(c, out, RVD_LIFECYCLE_FAILED, -1,
+                        "The VM crashed before a clean shutdown could be confirmed. Refresh its status.");
+    } else if (code == 83 || code == EXECUTION_CHANGED_EXIT) {
+        lifecycle_reply(c, out, RVD_LIFECYCLE_UNAVAILABLE, -1,
+                        "The enrolled VM is no longer active or its execution changed. Refresh its status.");
+    } else {
+        char fallback[400];
+        snprintf(fallback, sizeof fallback, "The libvirt QEMU operation failed. %s Check that the domain UUID exists",
+                 connection_hint(c->kind));
+        with_reason(reason, sizeof reason, "Libvirt could not stop the VM", message, fallback);
+        lifecycle_reply(c, out, RVD_LIFECYCLE_FAILED, code, reason);
+    }
+}
+
+/* Kotlin mutateObserved: an operation bound to the execution the caller saw. */
+static void vm_observed(const rvd_compartment *c, const char *operation, int kernel, int files, const char *execution,
+                        output *out)
+{
+    if (begin_operation(c, out) != 0) {
+        return;
+    }
+    const char *uri = libvirt_uri(c->kind);
+    char current[65];
+    int domain_id = 0;
+    rvd_vm_execution(uri, c->instance, current, &domain_id);
+    if (current[0] == '\0' || strcmp(current, execution) != 0) {
+        rvd_operation_end(c->instance);
+        lifecycle_reply(c, out, RVD_LIFECYCLE_UNAVAILABLE, -1, RVD_EXECUTION_CHANGED);
+        return;
+    }
+    char text[256];
+    int code = rvd_vm_action(uri, c->instance, operation, kernel, files, domain_id, text, sizeof text);
+    rvd_operation_end(c->instance);
+    int stop = strcmp(operation, "stop") == 0, force = strcmp(operation, "force-stop") == 0;
+    if (code == 0) {
+        if (stop || force) {
+            rvd_vm_forget_execution(uri, c->instance);
+        }
+        completed(out, operation, c->instance, stop ? "shutoff" : NULL);
+        return;
+    }
+    const char *message = code == 85 ? text : NULL;
+    char reason[600], prefix[64], fallback[96];
+    if (code == EXECUTION_CHANGED_EXIT) {
+        lifecycle_reply(c, out, RVD_LIFECYCLE_UNAVAILABLE, -1, RVD_EXECUTION_CHANGED);
+    } else if (stop && code == 87) {
+        lifecycle_reply(c, out, RVD_LIFECYCLE_FAILED, -1,
+                        "Shutdown was requested, but the VM did not confirm it stopped. Refresh its status.");
+    } else if (stop && code == 86) {
+        lifecycle_reply(c, out, RVD_LIFECYCLE_FAILED, -1,
+                        "The VM crashed before a clean shutdown could be confirmed. Refresh its status.");
+    } else if (strcmp(operation, "resume") == 0) {
+        activation_failure(c, code, message, out);
+    } else {
+        snprintf(prefix, sizeof prefix, "Libvirt could not %s the VM", operation);
+        snprintf(fallback, sizeof fallback, "Libvirt could not %s the selected VM. Refresh its status.", operation);
+        with_reason(reason, sizeof reason, prefix, message, fallback);
+        lifecycle_reply(c, out, RVD_LIFECYCLE_FAILED, code, reason);
     }
 }
 
@@ -729,12 +973,64 @@ static int compartment_lifecycle(const char *command, int protocol, output *out)
         lifecycle_invalid(out, reason);
         return out->used;
     }
-    if (n > 2 && vm && strcmp(verb, "resume") != 0) {
-        return RVD_COMPAT_NOT_PORTED; /* an observed VM mutation */
+    const char *execution = n > 2 ? fields[2] : NULL;
+    if (execution != NULL && vm && strcmp(verb, "resume") != 0) {
+        vm_observed(c, verb, 0, 0, execution, out);
+        return out->used;
     }
-    if (strcmp(verb, "pause") == 0 || strcmp(verb, "resume") == 0 || strcmp(verb, "start") == 0 ||
-        strcmp(verb, "stop") == 0) {
-        return RVD_COMPAT_NOT_PORTED;
+    if (strcmp(verb, "pause") == 0) {
+        if (vm) {
+            vm_action(c, "pause", 0, 0, out);
+        } else {
+            podman_action(c, "pause", out);
+        }
+        return out->used;
+    }
+    int start = strcmp(verb, "start") == 0;
+    if (strcmp(verb, "resume") == 0 || start) {
+        /* A VM checks its kernel and file mediation as it starts; anything else required is unmet before it starts. */
+        int kernel = vm && guarantee_required(c, 0), files = vm && guarantee_required(c, 2);
+        const char *names[RVD_GUARANTEES];
+        size_t unmet = 0;
+        for (size_t i = 0; i < c->guarantee_count; i++) {
+            int g = c->guarantees[i];
+            if (!((g == 0 && kernel) || (g == 2 && files))) {
+                names[unmet++] = rvd_guarantee_name(g);
+            }
+        }
+        if (unmet > 0) {
+            qsort(names, unmet, sizeof names[0], compare_names);
+            char reason[256] = "Unmet guarantees: ";
+            for (size_t i = 0; i < unmet; i++) {
+                snprintf(reason + strlen(reason), sizeof reason - strlen(reason), "%s%s", i ? ", " : "", names[i]);
+            }
+            lifecycle_reply(c, out, RVD_LIFECYCLE_UNAVAILABLE, -1, reason);
+            return out->used;
+        }
+        if (!start) {
+            if (execution != NULL && vm) {
+                vm_observed(c, "resume", kernel, files, execution, out);
+            } else if (vm) {
+                vm_action(c, "resume", kernel, files, out);
+            } else {
+                podman_action(c, "resume", out);
+            }
+            return out->used;
+        }
+        if (vm) {
+            vm_action(c, "start", kernel, files, out);
+        } else {
+            podman_action(c, "start", out);
+        }
+        return out->used;
+    }
+    if (strcmp(verb, "stop") == 0) {
+        if (vm) {
+            vm_action(c, "stop", 0, 0, out);
+        } else {
+            podman_action(c, "stop", out);
+        }
+        return out->used;
     }
     if (strcmp(verb, "inspect") == 0) {
         inspect_compartment(c, out);
@@ -845,7 +1141,17 @@ static void capabilities_for(const char *arguments, int protocol, capability_rep
         r->refusal = RVD_EXECUTION_CHANGED;
         return;
     }
-    observe(r->c, expected, &r->obs);
+    if (rvd_operation_begin(r->c->instance) != 0) {
+        memset(&r->obs, 0, sizeof r->obs);
+        r->obs.reply = RVD_OBS_FAILED;
+        r->obs.code = -1;
+        snprintf(r->obs.reason, sizeof r->obs.reason, "%s",
+                 vm ? "A libvirt QEMU operation is already running. Try again after it completes"
+                    : "A Podman operation is already running. Try again after it completes");
+    } else {
+        observe(r->c, expected, &r->obs);
+        rvd_operation_end(r->c->instance);
+    }
     const char *execution = r->obs.observed && r->obs.execution[0] ? r->obs.execution : NULL;
     if (expected != NULL && (execution == NULL || strcmp(execution, expected) != 0)) {
         r->refusal = RVD_EXECUTION_CHANGED;

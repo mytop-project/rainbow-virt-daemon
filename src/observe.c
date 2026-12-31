@@ -831,6 +831,11 @@ static void current_execution(virConnectPtr connection, const char *uri, const c
     virDomainFree(domain);
 }
 
+void rvd_vm_forget_execution(const char *uri, const char *uuid)
+{
+    forget_executions(uri, uuid);
+}
+
 void rvd_vm_execution(const char *uri, const char *uuid, char execution[65], int *domain_id)
 {
     execution[0] = '\0';
