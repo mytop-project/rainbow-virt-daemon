@@ -65,6 +65,17 @@ static void put_nullable(output *out, const char *text)
     }
 }
 
+/* Copies `text` into `out`, cut to fit. */
+static void copy_text(char *out, size_t size, const char *text)
+{
+    size_t n = strlen(text);
+    if (n >= size) {
+        n = size - 1;
+    }
+    memcpy(out, text, n);
+    out[n] = '\0';
+}
+
 static int exists(const char *path)
 {
     struct stat st;
@@ -205,7 +216,7 @@ static int first_line(char *const argv[], char *line, size_t size, char **all)
         snprintf(copy, sizeof copy, "%.*s", (int)(n < sizeof copy ? n : sizeof copy - 1), p);
         trim(copy);
         if (copy[0] != '\0') {
-            snprintf(line, size, "%s", copy);
+            copy_text(line, size, copy);
             return 1;
         }
         p += n + (p[n] == '\n');
@@ -369,7 +380,7 @@ static void find_engine(distrobox_engine *e)
         }
         if (strcmp(value, "autodetect") != 0) {
             snprintf(manager, sizeof manager, "%s", value);
-            snprintf(e->source, sizeof e->source, "%s", files[i]);
+            copy_text(e->source, sizeof e->source, files[i]);
         } else {
             manager[0] = '\0';
             snprintf(e->source, sizeof e->source, "autodetected");
