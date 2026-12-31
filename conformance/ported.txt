@@ -14,3 +14,6 @@ desktop/
 validate/
 isolation/usage
 policy/
+inventory/compartments-p1
+inventory/compartments-p2
+inventory/reload

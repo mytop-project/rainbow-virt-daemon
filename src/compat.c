@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "rvd_compat.h"
+#include "rvd_inventory.h"
 
 #include <fcntl.h>
 #include <stdarg.h>
@@ -342,6 +343,7 @@ int rvd_compat_read_only(const char *command)
 int rvd_compat_answers(const char *command)
 {
     if (strcmp(command, "daemon-capabilities") == 0 || strcmp(command, "managed-container") == 0 ||
+        strcmp(command, "compartments") == 0 || strcmp(command, "reload-inventory") == 0 ||
         word_is(command, "resource-policy-preview")) {
         return 1;
     }
@@ -351,8 +353,13 @@ int rvd_compat_answers(const char *command)
 
 int rvd_compat_reply(const char *command, int protocol, char *buf, size_t capacity)
 {
-    (void)protocol; /* read by the inventory replies (J4b step 2) */
     output out = {buf, capacity, 0};
+    if (strcmp(command, "compartments") == 0) {
+        return rvd_inventory_render(rvd_inventory_current(), protocol, buf, capacity);
+    }
+    if (strcmp(command, "reload-inventory") == 0) {
+        return rvd_inventory_reload((unsigned)geteuid(), protocol, buf, capacity);
+    }
     if (strcmp(command, "daemon-capabilities") == 0) {
         put(&out, "{\"protocol\":2,\"compartmentKinds\":[\"ROOTLESS_PODMAN\",\"LIBVIRT_QEMU_SESSION\","
                   "\"LIBVIRT_QEMU_SYSTEM\",\"INTEGRATED_CONTAINER\"]}");

@@ -3,10 +3,12 @@
 #include "rvd_events.h"
 #include "rvd_libvirt.h"
 #include "rvd_server.h"
+#include "rvd_inventory.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define DEFAULT_TRUST "/usr/share/rainbow-virt-daemon/trust.conf"
 
@@ -66,6 +68,12 @@ int main(int argc, char **argv)
             fprintf(stderr, "rainbow-virt-daemon: no socket was passed by the service manager\n");
             return 1;
         }
+    }
+    /* The inventory is read before the socket opens, as the Kotlin daemon did; one that cannot be used stops the start. */
+    char reason[4352];
+    if (rvd_inventory_load((unsigned)geteuid(), reason, sizeof reason) != 0) {
+        fprintf(stderr, "rainbow-virt-daemon: %s\n", reason);
+        return 1;
     }
     static rvd_trust_list list;
     if (rvd_trust_load(trust, &list) < 0) {

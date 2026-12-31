@@ -12,16 +12,18 @@ pkg_check_modules(LIBVIRT REQUIRED IMPORTED_TARGET "libvirt >= 8.0")
 find_package(Threads REQUIRED)
 # OpenSSL's libcrypto for the audit log's SHA-256 chain, any 3.x or later.
 pkg_check_modules(CRYPTO REQUIRED IMPORTED_TARGET "libcrypto >= 3.0")
+# json-c for reading the compartment inventory, any release from 0.15 on.
+pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET "json-c >= 0.15")
 
 add_library(rvd STATIC src/version.c src/request.c src/reply.c src/caller.c src/policy.c src/server.c src/events.c
-            src/libvirt.c src/audit.c src/jobs.c src/compat.c)
+            src/libvirt.c src/audit.c src/jobs.c src/compat.c src/inventory.c)
 target_include_directories(rvd PUBLIC include)
-target_link_libraries(rvd PUBLIC PkgConfig::LIBVIRT PkgConfig::CRYPTO Threads::Threads)
+target_link_libraries(rvd PUBLIC PkgConfig::LIBVIRT PkgConfig::CRYPTO PkgConfig::JSONC Threads::Threads)
 
 add_executable(rainbow-virt-daemon src/main.c)
 target_link_libraries(rainbow-virt-daemon rvd)
 
-foreach(name version request policy server events libvirt audit jobs)
+foreach(name version request policy server events libvirt audit jobs inventory)
     add_executable(test_${name} tests/test_${name}.c)
     target_link_libraries(test_${name} rvd)
     add_test(NAME ${name} COMMAND test_${name})

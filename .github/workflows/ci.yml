@@ -21,7 +21,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install libvirt's C API and libcrypto
-        run: sudo apt-get update -q && sudo apt-get install -y -q libvirt-dev libssl-dev pkg-config
+        run: sudo apt-get update -q && sudo apt-get install -y -q libvirt-dev libssl-dev libjson-c-dev pkg-config
       - name: Build and test the C core (C11, warnings are errors)
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -54,7 +54,7 @@ jobs:
       - name: Install the build, Podman, the libvirt session and QEMU
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q libvirt-dev libssl-dev pkg-config podman libvirt-daemon libvirt-clients qemu-system-x86
+          sudo apt-get install -y -q libvirt-dev libssl-dev libjson-c-dev pkg-config podman libvirt-daemon libvirt-clients qemu-system-x86
       - name: Build the native daemon
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
