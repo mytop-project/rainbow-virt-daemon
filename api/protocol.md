@@ -84,6 +84,30 @@ gets `{"error": "This command is not available in the native runtime yet."}`. Th
 Programs that are not on the trust list may send every Kotlin request that only reads, as they could before. Requests
 that change a workload need a trusted caller.
 
+### The Kotlin command-line verbs (J4c step 4)
+
+The Kotlin client ran these verbs in its own process. The native daemon answers them as operations, so the trust check
+and the audit log cover them; only trusted callers may send them. A request is the verb, then one space and the
+command-line arguments that followed it as a JSON array of strings, for example
+`enroll ["box","My box","ROOTLESS_PODMAN","<64-hex container ID>","--require","MEDIATED_FILES"]`. A verb with no
+arguments may be sent alone. Line requests are limited to 224 bytes, so a long name or path needs framed mode.
+
+The reply is the JSON the Kotlin client printed as its last line, or `{"type":"failed","reason":"..."}` carrying the
+message the Kotlin client gave.
+
+| Verb | Arguments | Reply |
+| --- | --- | --- |
+| `enroll` | ID NAME BACKEND INSTANCE [`--require` GUARANTEE]... | `{"compartmentId","instanceId","restartRequired":true}` |
+| `unenroll` | ID BACKEND INSTANCE | the same |
+| `set-requirements` | ID BACKEND INSTANCE, then [`--require` G]... or `--add` G or `--remove` G | the same |
+| `check-inventory` | none | `{"type":"valid","compartments":N}` (the Kotlin client printed this as a sentence) |
+| `discover` | BACKEND | `{"backend","workloads":[{"instanceId","name","enrolledCompartmentId","manager"}],"truncated"}` |
+| `container-delete` | ID BACKEND INSTANCE | `type` ends in `ContainerDeleteReply.Deleted` (`compartmentId`, `containerId`, `notes`), `.Refused` (`reasons`) or `.Failed` (`reason`, `removed`) |
+
+The inventory edits write the file the way the Kotlin client did: under `.<file>.lock` (a POSIX record lock), through
+an owner-only temporary file and an atomic rename, at most 8 KiB, with the same directory checks. The daemon's own copy
+changes on `reload-inventory`, as before. The rest of the verbs follow in the order given on #1037.
+
 ## Operations in replacement step 1 (read only)
 
 ### `daemon-capabilities`
