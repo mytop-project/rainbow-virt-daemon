@@ -139,6 +139,7 @@ static int staged_spec_present(const char *runtime, const char *name)
 
 static int desktop_protocol = 1;
 static int desktop_snapshot(int protocol, const char *since_text, output *out);
+static int desktop_isolation(const char *id, const char *instance, int protocol, output *out);
 
 static int desktop(const char *command, output *out)
 {
