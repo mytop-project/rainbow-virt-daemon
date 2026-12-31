@@ -40,3 +40,6 @@ memory/
 display/
 console/
 execution/
+hello/info-p1
+hello/info-p2
+host/host-capabilities

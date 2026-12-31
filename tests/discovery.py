@@ -61,9 +61,10 @@ def check(path):
         ("hello\0shell", "INVALID_REQUEST"),
         ("hello shell", "PERMISSION_DENIED"), ("compartment-start abc", "PERMISSION_DENIED"),
         ("x" * 224, "PERMISSION_DENIED"),
-        ("host-capabilities", "UNSUPPORTED_OPERATION"),
     ]:
         assert exchange(path, command) == {"error": codes[code]}
+    # A Kotlin read, answered for any program of the user.
+    assert exchange(path, "host-capabilities")["type"] == "report"
     # As the Kotlin daemon did: a malformed declaration gets its refusal, and an oversized line no reply at all.
     assert exchange(path, "@proto=3 hello") == {"type": "invalid", "reason": "Malformed client declaration"}
     assert closed_without_reply(path, "x" * 225)

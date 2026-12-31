@@ -70,7 +70,7 @@ def framed_checks(path):
         assert replies[0][1] == hello_line
         assert replies[1][1] == line(path, "daemon-capabilities")
         assert replies[2][1] == {"error": {"code": "PERMISSION_DENIED", "reason": hello_line["errorCodes"]["PERMISSION_DENIED"]}}
-        assert replies[3][1]["error"]["code"] == "UNSUPPORTED_OPERATION"  # allowed read-only, not ported yet
+        assert replies[3][1]["type"] == "report"  # a Kotlin read, answered for any program of the user
         assert replies[4][1]["error"]["code"] == "PERMISSION_DENIED"
         assert replies[5][1]["error"]["code"] == "INVALID_REQUEST"
         assert replies[6][1]["error"]["code"] == "INVALID_REQUEST"
