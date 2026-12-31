@@ -41,3 +41,16 @@ native daemon gains them as socket operations (J4c and J4d), with the replies de
 `integrated-create`, `integrated-quadlet`, `integrated-adopt`, `distrobox-create`, `compose-enroll`, `compose-projects`,
 `snapshot-create`, `snapshot-list`, `snapshot-delete`, `snapshot-revert`, `image-trust`, `docker-context`,
 `podman-socket`, `docker-compat`, `compartment-metrics` and `compartment-events`.
+
+## What the recording shows
+
+The native daemon copies these replies as they are, so the switch changes nothing for clients. Changing any of them
+later is a protocol change, designed on #1037 like any other.
+
+- Force-stop is accepted only with an execution ID. Without one the reply is the generic "Expected compartment-start,
+  compartment-inspect, compartment-stop, compartment-pause, or compartment-resume", which doesn't mention force-stop.
+- Stopping a paused container fails with Podman's exit code 125. The desktop snapshot offers only Resume for a
+  paused workload, which matches.
+- An unknown command gets the legacy "Expected start, inspect, or stop".
+- A memory plan for a container with no memory limit is refused (`EXECUTION_OR_FINITE_LIMITS_UNVERIFIED`).
+- A graceful VM stop is not recorded: the fixture VM has no guest to answer ACPI. J4d adds a small guest image for it.
