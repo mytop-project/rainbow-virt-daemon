@@ -7,6 +7,7 @@
 #include "rvd_providers.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -138,11 +139,10 @@ static int staged_spec_present(const char *runtime, const char *name)
     return lstat(path, &info) == 0 && S_ISREG(info.st_mode) && info.st_size <= 64 * 1024;
 }
 
-static int desktop_protocol = 1;
 static int desktop_snapshot(int protocol, const char *since_text, output *out);
 static int desktop_isolation(const char *id, const char *instance, int protocol, output *out);
 
-static int desktop(const char *command, output *out)
+static int desktop(const char *command, int desktop_protocol, output *out)
 {
     char word[64];
     const char *space = strchr(command, ' ');
@@ -350,7 +350,20 @@ static void observe_states(int protocol, const char *states[RVD_INVENTORY_MAX])
     }
 }
 
+/* One overview at a time: the provider listing and the event journal are shared. */
+static pthread_mutex_t overview_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int statuses_locked(int protocol, output *out);
+
 static int statuses(int protocol, output *out)
+{
+    pthread_mutex_lock(&overview_lock);
+    int length = statuses_locked(protocol, out);
+    pthread_mutex_unlock(&overview_lock);
+    return length;
+}
+
+static int statuses_locked(int protocol, output *out)
 {
     const rvd_inventory *inventory = rvd_inventory_current();
     const char *states[RVD_INVENTORY_MAX];
@@ -536,7 +549,17 @@ static void put_actions(output *out, rvd_kind kind, const char *state)
     put(out, "[%s%s%s]", list, force && list[0] ? "," : "", force ? "\"FORCE_STOP\"" : "");
 }
 
+static int desktop_snapshot_locked(int protocol, const char *since_text, output *out);
+
 static int desktop_snapshot(int protocol, const char *since_text, output *out)
+{
+    pthread_mutex_lock(&overview_lock);
+    int length = desktop_snapshot_locked(protocol, since_text, out);
+    pthread_mutex_unlock(&overview_lock);
+    return length;
+}
+
+static int desktop_snapshot_locked(int protocol, const char *since_text, output *out)
 {
     const rvd_inventory *inventory = rvd_inventory_current();
     const char *states[RVD_INVENTORY_MAX];
@@ -1293,7 +1316,25 @@ int rvd_compat_answers(const char *command)
     return starts_with(command, "desktop-");
 }
 
+static int compat_reply(const char *command, int protocol, char *buf, size_t capacity);
+
+/* Requests run on worker threads. The inventory is replaced only by reload-inventory, which waits for the others. */
+static pthread_rwlock_t inventory_lock = PTHREAD_RWLOCK_INITIALIZER;
+
 int rvd_compat_reply(const char *command, int protocol, char *buf, size_t capacity)
+{
+    int reload = strcmp(command, "reload-inventory") == 0;
+    if (reload) {
+        pthread_rwlock_wrlock(&inventory_lock);
+    } else {
+        pthread_rwlock_rdlock(&inventory_lock);
+    }
+    int length = compat_reply(command, protocol, buf, capacity);
+    pthread_rwlock_unlock(&inventory_lock);
+    return length;
+}
+
+static int compat_reply(const char *command, int protocol, char *buf, size_t capacity)
 {
     output out = {buf, capacity, 0};
     if (strcmp(command, "compartments") == 0) {
@@ -1330,8 +1371,7 @@ int rvd_compat_reply(const char *command, int protocol, char *buf, size_t capaci
         return policy_preview(command, &out);
     }
     if (starts_with(command, "desktop-")) {
-        desktop_protocol = protocol;
-        return desktop(command, &out);
+        return desktop(command, protocol, &out);
     }
     if (strcmp(command, "compartment-statuses") == 0) {
         return statuses(protocol, &out);

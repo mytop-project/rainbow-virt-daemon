@@ -17,6 +17,7 @@
 #include <sys/random.h>
 #include <json-c/json.h>
 #include <pwd.h>
+#include <pthread.h>
 #include <unistd.h>
 
 /* ----- small helpers ----- */
@@ -755,8 +756,9 @@ static struct {
     char id[65];
 } executions[EXECUTIONS];
 static size_t next_execution;
+static pthread_mutex_t executions_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static void forget_executions(const char *uri, const char *uuid)
+static void forget_executions_locked(const char *uri, const char *uuid)
 {
     for (size_t i = 0; i < EXECUTIONS; i++) {
         if (strcmp(executions[i].uri, uri) == 0 && strcmp(executions[i].uuid, uuid) == 0) {
@@ -765,7 +767,23 @@ static void forget_executions(const char *uri, const char *uuid)
     }
 }
 
+static void forget_executions(const char *uri, const char *uuid)
+{
+    pthread_mutex_lock(&executions_lock);
+    forget_executions_locked(uri, uuid);
+    pthread_mutex_unlock(&executions_lock);
+}
+
+static void execution_for_locked(const char *uri, const char *uuid, int domain_id, char out[65]);
+
 static void execution_for(const char *uri, const char *uuid, int domain_id, char out[65])
+{
+    pthread_mutex_lock(&executions_lock);
+    execution_for_locked(uri, uuid, domain_id, out);
+    pthread_mutex_unlock(&executions_lock);
+}
+
+static void execution_for_locked(const char *uri, const char *uuid, int domain_id, char out[65])
 {
     for (size_t i = 0; i < EXECUTIONS; i++) {
         if (executions[i].domain_id == domain_id && strcmp(executions[i].uri, uri) == 0 &&
@@ -779,7 +797,7 @@ static void execution_for(const char *uri, const char *uuid, int domain_id, char
     if (getrandom(random, sizeof random, 0) != (ssize_t)sizeof random) {
         return;
     }
-    forget_executions(uri, uuid); /* a new activation replaces the old one */
+    forget_executions_locked(uri, uuid); /* a new activation replaces the old one */
     char evidence[160];
     int used = snprintf(evidence, sizeof evidence, "libvirt-qemu:");
     for (size_t i = 0; i < sizeof random; i++) {

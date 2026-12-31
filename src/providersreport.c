@@ -6,6 +6,7 @@
 #include "rvd_providers.h"
 
 #include <json-c/json.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -749,7 +750,20 @@ static void podman_system_record(record *r)
     reason(r, "This environment service runs as you. System-wide providers come with the system service (tracker #1001).");
 }
 
+/* Its working buffers are shared, so one report at a time. */
+static pthread_mutex_t report_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int providers_reply_locked(char *buf, size_t capacity);
+
 int rvd_providers_reply(char *buf, size_t capacity)
+{
+    pthread_mutex_lock(&report_lock);
+    int length = providers_reply_locked(buf, capacity);
+    pthread_mutex_unlock(&report_lock);
+    return length;
+}
+
+static int providers_reply_locked(char *buf, size_t capacity)
 {
     output out = {buf, capacity, 0};
     size_t host_capacity = 256 * 1024;

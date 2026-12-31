@@ -7,6 +7,7 @@
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include <libxml/xpath.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -392,7 +393,20 @@ static void put_guest(output *out, xmlXPathContextPtr context, xmlNodePtr arch, 
     }
 }
 
+/* Its working buffers are shared, so one report at a time. */
+static pthread_mutex_t report_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int libvirt_capabilities_reply_locked(int system, char *buf, size_t capacity);
+
 int rvd_libvirt_capabilities_reply(int system, char *buf, size_t capacity)
+{
+    pthread_mutex_lock(&report_lock);
+    int length = libvirt_capabilities_reply_locked(system, buf, capacity);
+    pthread_mutex_unlock(&report_lock);
+    return length;
+}
+
+static int libvirt_capabilities_reply_locked(int system, char *buf, size_t capacity)
 {
     output out = {buf, capacity, 0};
     const char *uri = system ? "qemu:///system" : "qemu:///session";

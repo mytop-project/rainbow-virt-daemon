@@ -248,6 +248,12 @@ static void hello(output *out, rvd_class klass)
                 "\"PERMISSION_DENIED\":\"" RVD_DENIED "\",\"UNSUPPORTED_OPERATION\":\"" RVD_UNSUPPORTED "\"}}");
 }
 
+int rvd_reply_native(const char *command)
+{
+    const char *rest;
+    return find_operation(command, &rest) >= 0;
+}
+
 int rvd_operation_known(const char *command)
 {
     const char *rest;

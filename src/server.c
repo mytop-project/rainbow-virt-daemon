@@ -2,6 +2,7 @@
 
 #include "rvd_server.h"
 #include "rvd_compat.h"
+#include "rvd_workers.h"
 
 #include "rvd_audit.h"
 #include "rvd_caller.h"
@@ -59,6 +60,8 @@ typedef struct {
     int close_after_write;
     int subscribed;
     uint64_t cursor; /* the last event number sent to this subscriber */
+    uint64_t token;  /* names this connection to the workers */
+    int pending;     /* a worker is answering its request; nothing more is read until it has */
 } connection;
 
 typedef struct {
@@ -66,7 +69,10 @@ typedef struct {
     connection conns[MAX_CONNECTIONS];
     size_t count;
     int served;
+    uint64_t next_token;
 } server;
+
+#define SERVICE_BUSY "The service is busy. Try again shortly."
 
 static int64_t now_ms(void)
 {
@@ -145,6 +151,30 @@ static void line_error(connection *c, const char *reason)
     line_reply(c, body, (size_t)length);
 }
 
+/* Hands a request that may ask a provider to a worker. Returns 0, or -1 when every worker is busy. */
+static int hand_off(connection *c, const rvd_request *request, int framed, uint32_t id, size_t limit)
+{
+    rvd_work *work = calloc(1, sizeof *work);
+    if (work == NULL || strlen(request->command) >= sizeof work->command) {
+        free(work);
+        return -1;
+    }
+    work->token = c->token;
+    work->framed = framed;
+    work->frame_id = id;
+    work->klass = c->klass;
+    work->protocol = request->protocol;
+    memcpy(work->command, request->command, strlen(request->command) + 1);
+    work->reply_limit = limit;
+    if (rvd_workers_submit(work) != 0) {
+        free(work);
+        return -1;
+    }
+    c->pending = 1;
+    c->deadline_ms = INT64_MAX; /* the worker's provider calls carry their own time limits */
+    return 0;
+}
+
 static void answer_line(server *s, connection *c, char *line)
 {
     rvd_request request;
@@ -164,7 +194,13 @@ static void answer_line(server *s, connection *c, char *line)
         line_error(c, SUBSCRIBE_NEEDS_FRAMES);
         return;
     }
-    /* Replies grow as needed: a host report or a libvirt capability list can be larger than most. */
+    if (!rvd_reply_native(request.command)) {
+        if (hand_off(c, &request, 0, 0, LINE_REPLY_LIMIT) != 0) {
+            line_error(c, SERVICE_BUSY);
+        }
+        return;
+    }
+    /* Replies grow as needed. */
     for (size_t capacity = 64 * 1024; capacity <= LINE_REPLY_LIMIT; capacity *= 2) {
         char *reply = malloc(capacity);
         if (reply == NULL) {
@@ -305,6 +341,9 @@ static int answer_frame(server *s, connection *c, uint32_t id, char *body, size_
     if (!rvd_operation_known(request.command)) {
         return frame_error(c, id, "UNSUPPORTED_OPERATION", RVD_UNSUPPORTED);
     }
+    if (!rvd_reply_native(request.command)) {
+        return hand_off(c, &request, 1, id, FRAME_REPLY_LIMIT) == 0 ? 0 : frame_error(c, id, "BUSY", SERVICE_BUSY);
+    }
     for (size_t capacity = 16 * 1024; capacity <= FRAME_REPLY_LIMIT; capacity *= 2) {
         char *reply = malloc(capacity);
         if (reply == NULL) {
@@ -326,7 +365,7 @@ static int answer_frame(server *s, connection *c, uint32_t id, char *body, size_
  * a frame was answered, 0 when more input is needed, -1 when the connection must close. */
 static int process_frame(server *s, connection *c)
 {
-    if (c->out_used > c->out_sent || c->in_used < FRAME_HEADER) {
+    if (c->pending || c->out_used > c->out_sent || c->in_used < FRAME_HEADER) {
         return 0;
     }
     uint32_t length = get_u32(c->in);
@@ -468,6 +507,7 @@ static void accept_one(server *s, int listener)
         return;
     }
     c.mode = MODE_UNDECIDED;
+    c.token = ++s->next_token;
     set_deadline(&c);
     s->conns[s->count++] = c;
 }
@@ -529,6 +569,39 @@ int rvd_activation_fd(void)
     return 3;
 }
 
+/* Writes each finished worker reply to its connection, if that connection is still open. */
+static void deliver(server *s)
+{
+    rvd_work *list = rvd_workers_finished();
+    while (list != NULL) {
+        rvd_work *work = list;
+        list = list->next;
+        for (size_t i = 0; i < s->count; i++) {
+            connection *c = &s->conns[i];
+            if (c->token != work->token || !c->pending) {
+                continue;
+            }
+            c->pending = 0;
+            if (work->framed) {
+                int written = work->reply != NULL
+                                  ? frame(c, work->frame_id, work->reply, work->reply_length)
+                                  : frame_error(c, work->frame_id, "REPLY_TOO_LARGE",
+                                                "The reply is larger than the framed protocol allows.");
+                if (written != 0) {
+                    c->close_after_write = 1;
+                }
+            } else if (work->reply != NULL) {
+                line_reply(c, work->reply, work->reply_length);
+            } else {
+                line_error(c, RVD_INVALID);
+            }
+            set_deadline(c);
+            break;
+        }
+        rvd_work_free(work);
+    }
+}
+
 int rvd_serve_with(const rvd_serve_options *options)
 {
     int listener = open_listener(options);
@@ -540,8 +613,13 @@ int rvd_serve_with(const rvd_serve_options *options)
         return -1;
     }
     s->options = options;
+    int work_fd = rvd_workers_start();
+    if (work_fd < 0) {
+        free(s);
+        return -1;
+    }
     int64_t idle_since = now_ms();
-    struct pollfd fds[MAX_CONNECTIONS + 2];
+    struct pollfd fds[MAX_CONNECTIONS + 3];
 
     for (;;) {
         int done = options->max_requests > 0 && s->served >= options->max_requests;
@@ -555,13 +633,15 @@ int rvd_serve_with(const rvd_serve_options *options)
         if (listening) {
             fds[n++] = (struct pollfd){.fd = listener, .events = POLLIN, .revents = 0};
         }
+        size_t work_slot = n;
+        fds[n++] = (struct pollfd){.fd = work_fd, .events = POLLIN, .revents = 0};
         size_t event_slot = n;
         if (options->event_fd >= 0) {
             fds[n++] = (struct pollfd){.fd = options->event_fd, .events = POLLIN, .revents = 0};
         }
         for (size_t i = 0; i < s->count; i++) {
             connection *c = &s->conns[i];
-            short events = c->out_used > c->out_sent ? POLLOUT : POLLIN;
+            short events = c->pending ? 0 : c->out_used > c->out_sent ? POLLOUT : POLLIN;
             fds[n++] = (struct pollfd){.fd = c->fd, .events = events, .revents = 0};
             if (c->deadline_ms == INT64_MAX) {
                 continue; /* a subscriber has no deadline */
@@ -585,6 +665,9 @@ int rvd_serve_with(const rvd_serve_options *options)
                 continue;
             }
             break;
+        }
+        if (fds[work_slot].revents & POLLIN) {
+            deliver(s);
         }
         size_t first = event_slot + (options->event_fd >= 0 ? 1 : 0);
         int events_ready = options->event_fd >= 0 && (fds[event_slot].revents & POLLIN);
