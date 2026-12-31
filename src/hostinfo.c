@@ -272,107 +272,116 @@ static void decode_mount_path(const char *in, char *out, size_t size)
     out[o] = '\0';
 }
 
-/* Kotlin readCurrentControllers: this process's unified cgroup, most specific mount first. Caller frees. */
+/* Kotlin LinuxKernelFacts.cgroup2ControllerPaths: the cgroup.controllers candidates for a unified membership, most
+ * specific mount first, without repeats. The caller frees each path. */
+size_t rvd_cgroup2_candidates(const char *membership, const char *mountinfo_text, char **paths, size_t max)
+{
+    char group[PATH_MAX] = "";
+    for (const char *line = membership; line && *line;) {
+        size_t length = strcspn(line, "\n");
+        if (strncmp(line, "0::", 3) == 0 && length - 3 < sizeof group) {
+            memcpy(group, line + 3, length - 3);
+            group[length - 3] = '\0';
+            break;
+        }
+        line += length + (line[length] == '\n');
+    }
+    size_t count = 0;
+    if (mountinfo_text == NULL || group[0] == '\0' || !clean_absolute(group)) {
+        return 0;
+    }
+    char *mountinfo = strdup(mountinfo_text);
+    size_t lengths[256];
+    for (char *line = mountinfo; line && *line && count < max && count < 256;) {
+        size_t length = strcspn(line, "\n");
+        char saved = line[length];
+        line[length] = '\0';
+        char *separator = strstr(line, " - ");
+        if (separator != NULL && strncmp(separator + 3, "cgroup2", 7) == 0 &&
+            (separator[10] == ' ' || separator[10] == '\0')) {
+            char fields[6][PATH_MAX];
+            size_t n = 0;
+            for (char *p = line; p < separator && n < 6;) {
+                size_t len = strcspn(p, " ");
+                if (p + len > separator) {
+                    len = (size_t)(separator - p);
+                }
+                if (len >= PATH_MAX) {
+                    len = PATH_MAX - 1;
+                }
+                memcpy(fields[n], p, len);
+                fields[n][len] = '\0';
+                n++;
+                p += len + 1;
+            }
+            if (n >= 5) {
+                char root[PATH_MAX], mount[PATH_MAX];
+                decode_mount_path(fields[3], root, sizeof root);
+                decode_mount_path(fields[4], mount, sizeof mount);
+                const char *suffix = NULL;
+                size_t root_length = strlen(root);
+                if (clean_absolute(root) && clean_absolute(mount)) {
+                    if (strcmp(root, "/") == 0) {
+                        suffix = group;
+                    } else if (strcmp(group, root) == 0) {
+                        suffix = "";
+                    } else if (strncmp(group, root, root_length) == 0 && group[root_length] == '/') {
+                        suffix = group + root_length;
+                    }
+                }
+                if (suffix != NULL) {
+                    size_t mount_length = strlen(mount), suffix_length = strlen(suffix);
+                    while (mount_length > 0 && mount[mount_length - 1] == '/') {
+                        mount_length--;
+                    }
+                    while (suffix_length > 0 && suffix[suffix_length - 1] == '/') {
+                        suffix_length--;
+                    }
+                    char *path = NULL;
+                    if (asprintf(&path, "%.*s%.*s/cgroup.controllers", (int)mount_length, mount, (int)suffix_length,
+                                 suffix) >= 0) {
+                        int repeat = 0;
+                        for (size_t i = 0; i < count; i++) {
+                            repeat |= strcmp(paths[i], path) == 0;
+                        }
+                        if (repeat) {
+                            free(path);
+                        } else {
+                            /* stable: after every candidate whose mount root is as long or longer */
+                            size_t at = count;
+                            while (at > 0 && lengths[at - 1] < root_length) {
+                                paths[at] = paths[at - 1];
+                                lengths[at] = lengths[at - 1];
+                                at--;
+                            }
+                            paths[at] = path;
+                            lengths[at] = root_length;
+                            count++;
+                        }
+                    }
+                }
+            }
+        }
+        line[length] = saved;
+        line += length + (saved == '\n');
+    }
+    free(mountinfo);
+    return count;
+}
+
+/* Kotlin readCurrentControllers: the first candidate that reads. Caller frees. */
 static char *current_controllers(void)
 {
     char *membership = read_text("/proc/self/cgroup", 64 * 1024);
     char *mountinfo = read_text("/proc/self/mountinfo", 1024 * 1024);
+    char *paths[64];
+    size_t count = rvd_cgroup2_candidates(membership, mountinfo, paths, 64);
     char *result = NULL;
-    char group[PATH_MAX] = "";
-    if (membership != NULL) {
-        for (char *line = membership; *line;) {
-            size_t length = strcspn(line, "\n");
-            if (strncmp(line, "0::", 3) == 0 && length - 3 < sizeof group) {
-                memcpy(group, line + 3, length - 3);
-                group[length - 3] = '\0';
-                break;
-            }
-            line += length + (line[length] == '\n');
+    for (size_t i = 0; i < count; i++) {
+        if (result == NULL) {
+            result = read_text(paths[i], 64 * 1024);
         }
-    }
-    if (mountinfo != NULL && group[0] != '\0' && clean_absolute(group)) {
-        /* candidates sorted by the mount root's length, longest first, without repeats */
-        char *paths[64];
-        size_t lengths[64];
-        size_t count = 0;
-        for (char *line = mountinfo; *line && count < 64;) {
-            size_t length = strcspn(line, "\n");
-            char saved = line[length];
-            line[length] = '\0';
-            char *separator = strstr(line, " - ");
-            if (separator != NULL && strncmp(separator + 3, "cgroup2", 7) == 0 &&
-                (separator[10] == ' ' || separator[10] == '\0')) {
-                char fields[6][PATH_MAX];
-                size_t n = 0;
-                for (char *p = line; p < separator && n < 6;) {
-                    size_t len = strcspn(p, " ");
-                    if (p + len > separator) {
-                        len = (size_t)(separator - p);
-                    }
-                    if (len >= PATH_MAX) {
-                        len = PATH_MAX - 1;
-                    }
-                    memcpy(fields[n], p, len);
-                    fields[n][len] = '\0';
-                    n++;
-                    p += len + 1;
-                }
-                if (n >= 5) {
-                    char root[PATH_MAX], mount[PATH_MAX];
-                    decode_mount_path(fields[3], root, sizeof root);
-                    decode_mount_path(fields[4], mount, sizeof mount);
-                    const char *suffix = NULL;
-                    size_t root_length = strlen(root);
-                    if (clean_absolute(root) && clean_absolute(mount)) {
-                        if (strcmp(root, "/") == 0) {
-                            suffix = group;
-                        } else if (strcmp(group, root) == 0) {
-                            suffix = "";
-                        } else if (strncmp(group, root, root_length) == 0 && group[root_length] == '/') {
-                            suffix = group + root_length;
-                        }
-                    }
-                    if (suffix != NULL) {
-                        size_t mount_length = strlen(mount), suffix_length = strlen(suffix);
-                        while (mount_length > 0 && mount[mount_length - 1] == '/') {
-                            mount_length--;
-                        }
-                        while (suffix_length > 0 && suffix[suffix_length - 1] == '/') {
-                            suffix_length--;
-                        }
-                        char *path = NULL;
-                        if (asprintf(&path, "%.*s%.*s/cgroup.controllers", (int)mount_length, mount, (int)suffix_length,
-                                     suffix) >= 0) {
-                            int repeat = 0;
-                            for (size_t i = 0; i < count; i++) {
-                                repeat |= strcmp(paths[i], path) == 0;
-                            }
-                            if (repeat) {
-                                free(path);
-                            } else {
-                                size_t at = count;
-                                while (at > 0 && lengths[at - 1] < root_length) {
-                                    paths[at] = paths[at - 1];
-                                    lengths[at] = lengths[at - 1];
-                                    at--;
-                                }
-                                paths[at] = path;
-                                lengths[at] = root_length;
-                                count++;
-                            }
-                        }
-                    }
-                }
-            }
-            line[length] = saved;
-            line += length + (saved == '\n');
-        }
-        for (size_t i = 0; i < count; i++) {
-            if (result == NULL) {
-                result = read_text(paths[i], 64 * 1024);
-            }
-            free(paths[i]);
-        }
+        free(paths[i]);
     }
     free(membership);
     free(mountinfo);

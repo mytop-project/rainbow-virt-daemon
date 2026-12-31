@@ -45,3 +45,5 @@ hello/info-p2
 host/host-capabilities
 host/libvirt-capabilities
 host/libvirt-capabilities-system
+host/providers
+host/resource-observations

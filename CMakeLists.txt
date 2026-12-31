@@ -19,7 +19,8 @@ pkg_check_modules(LIBXML REQUIRED IMPORTED_TARGET "libxml-2.0 >= 2.9")
 
 add_library(rvd STATIC src/version.c src/request.c src/reply.c src/caller.c src/policy.c src/server.c src/events.c
             src/libvirt.c src/audit.c src/jobs.c src/compat.c src/inventory.c src/providers.c
-            src/observe.c src/hostinfo.c src/libvirtcaps.c)
+            src/observe.c src/hostinfo.c src/libvirtcaps.c
+            src/providersreport.c src/resources.c)
 target_include_directories(rvd PUBLIC include)
 target_link_libraries(rvd PUBLIC PkgConfig::LIBVIRT PkgConfig::CRYPTO PkgConfig::JSONC PkgConfig::LIBXML Threads::Threads)
 
