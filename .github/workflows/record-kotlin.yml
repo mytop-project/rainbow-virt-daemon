@@ -1,0 +1,74 @@
+name: Record the Kotlin daemon
+
+# Records what the frozen Kotlin rainbow-virtd answers to conformance/requests.json, so the native daemon can be held to
+# the same replies (tracker #1037, job J4a). The recording is an artifact; a commit on develop checks it in. It then
+# replays the same requests against the same daemon, which must all compare as the same: that proves the recording and
+# the normalization are stable before anything is compared with the native daemon.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: mytop-containers commit to record
+        default: c3e9cea61a25650f7004017e253d6cef2cd1973d
+  push:
+    branches: [develop]
+    paths: [conformance/requests.json, conformance/setup-fixture.sh, conformance/vm.xml, scripts/conformance.py, .github/workflows/record-kotlin.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CONTAINERS_REF: ${{ inputs.ref || 'c3e9cea61a25650f7004017e253d6cef2cd1973d' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: mytop-project/mytop-containers
+          ref: ${{ env.CONTAINERS_REF }}
+          path: kotlin
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+      - name: Build the Kotlin daemon as it was frozen
+        working-directory: kotlin
+        run: ./gradlew :container-agent:installDist --stacktrace || { sleep 90; ./gradlew :container-agent:installDist --stacktrace; }
+      - name: Install Podman, the libvirt session and QEMU
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q podman libvirt-daemon libvirt-clients python3-libvirt qemu-system-x86 qemu-utils
+      - name: Make the workloads and record
+        shell: bash
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg"
+          mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_RUNTIME_DIR/rainbow-virtd"
+          mkdir -m 700 -p "$RUNNER_TEMP/inventory" out
+          conformance/setup-fixture.sh out/vars.json "$RUNNER_TEMP/inventory/compartments.json"
+          sock="$XDG_RUNTIME_DIR/rainbow-virtd/agent.sock"
+          MYTOP_COMPARTMENTS_FILE="$RUNNER_TEMP/inventory/compartments.json" \
+            kotlin/container-agent/build/install/rainbow-virtd/bin/rainbow-virtd --listen "$sock" > out/daemon.log 2>&1 &
+          for _ in $(seq 300); do test -S "$sock" && break; sleep 0.1; done
+          test -S "$sock" || { cat out/daemon.log; exit 1; }
+          python3 -I scripts/conformance.py record "$sock" out/vars.json out/replies.json \
+            --source "mytop-containers $CONTAINERS_REF (Kotlin rainbow-virtd, frozen)"
+          python3 -I scripts/conformance.py check "$sock" out/vars.json out/replies.json --report out/self-check.json
+      - name: Keep the daemon's log
+        if: always()
+        run: |
+          mkdir -p out
+          cp -f "$RUNNER_TEMP"/inventory/compartments.json out/ 2>/dev/null || true
+          XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg" virsh -c qemu:///session list --all > out/virsh.txt 2>&1 || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: kotlin-daemon-recording
+          path: out/
