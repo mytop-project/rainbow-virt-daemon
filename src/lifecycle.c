@@ -134,6 +134,34 @@ void rvd_podman_action(const char *container_id, const char *operation, rvd_life
     r->kind = RVD_LIFECYCLE_COMPLETED;
 }
 
+int rvd_podman_update(const char *container_id, const char *first, const char *second)
+{
+    char *argv[] = {"/usr/bin/podman", "--remote=false", "container", "update", (char *)first, (char *)second, "--",
+                    (char *)container_id, NULL};
+    if (second == NULL) {
+        argv[5] = "--";
+        argv[6] = (char *)container_id;
+        argv[7] = NULL;
+    }
+    char text[4097];
+    size_t length = 0;
+    int code = -1;
+    if (rvd_run(argv, 25000, text, 4096, &length, &code) != RVD_RUN_OK || code != 0) {
+        return 0;
+    }
+    text[length] = '\0';
+    char *start = text;
+    while (*start == ' ' || *start == '\n' || *start == '\t' || *start == '\r') {
+        start++;
+    }
+    size_t end = strlen(start);
+    while (end > 0 && (start[end - 1] == ' ' || start[end - 1] == '\n' || start[end - 1] == '\t' || start[end - 1] == '\r')) {
+        end--;
+    }
+    start[end] = '\0';
+    return strcmp(start, container_id) == 0;
+}
+
 /* ----- libvirt (the LIFECYCLE script's operations) ----- */
 
 static void quiet(void *data, virErrorPtr error)

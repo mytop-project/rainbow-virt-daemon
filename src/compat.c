@@ -5,6 +5,7 @@
 #include "rvd_inventory.h"
 #include "rvd_lifecycle.h"
 #include "rvd_observe.h"
+#include "rvd_resourceplans.h"
 #include "rvd_providers.h"
 
 #include <errno.h>
@@ -1479,7 +1480,7 @@ static void rejected(output *out, const char *reason)
     put(out, "{\"type\":\"rejected\",\"reason\":\"%s\"}", reason);
 }
 
-/* compartment-resource-observations ID: the refusals; the cgroup readings come with J4c's resource work. */
+/* compartment-resource-observations ID: execution-bound cgroup readings of an enrolled Podman container. */
 static int resource_observations(const char *command, int protocol, output *out)
 {
     char fields[3][232];
@@ -1496,13 +1497,8 @@ static int resource_observations(const char *command, int protocol, output *out)
         unavailable_reply(out, "BACKEND_NOT_SUPPORTED");
         return out->used;
     }
-    rvd_observation obs;
-    rvd_observe_podman(c->instance, &obs);
-    if (!obs.observed || obs.execution[0] == '\0') {
-        unavailable_reply(out, "EXECUTION_BINDING_UNVERIFIED");
-        return out->used;
-    }
-    return RVD_COMPAT_NOT_PORTED;
+    out->used = rvd_box_resources_reply(c, out->buf, out->capacity);
+    return out->used;
 }
 
 /* compartment-cpu-plan/-apply and compartment-memory-plan/-apply: parsing and the refusals before any reading. */
@@ -1552,16 +1548,14 @@ static int persistent_plan(const char *command, int protocol, int memory, output
         rejected(out, "BACKEND_NOT_SUPPORTED");
         return out->used;
     }
-    if (applying) {
-        return RVD_COMPAT_NOT_PORTED;
+    if (memory) {
+        out->used = applying ? rvd_box_memory_apply(c, (int)amount, fields[3], out->buf, out->capacity)
+                             : rvd_box_memory_plan(c, (int)amount, out->buf, out->capacity);
+    } else {
+        out->used = applying ? rvd_box_cpu_apply(c, (int)amount, fields[3], out->buf, out->capacity)
+                             : rvd_box_cpu_plan(c, (int)amount, out->buf, out->capacity);
     }
-    rvd_observation obs;
-    rvd_observe_podman(c->instance, &obs);
-    if (!obs.observed || obs.execution[0] == '\0') {
-        rejected(out, memory ? "EXECUTION_OR_FINITE_LIMITS_UNVERIFIED" : "EXECUTION_UNVERIFIED");
-        return out->used;
-    }
-    return RVD_COMPAT_NOT_PORTED;
+    return out->used;
 }
 
 /* ----- the table ----- */

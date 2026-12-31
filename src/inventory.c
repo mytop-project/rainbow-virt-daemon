@@ -495,10 +495,16 @@ int rvd_inventory_read(unsigned uid, int require_file, rvd_inventory *out, char 
 /* ----- the daemon's copy, and its replies ----- */
 
 static rvd_inventory current;
+static unsigned long generation;
 
 const rvd_inventory *rvd_inventory_current(void)
 {
     return &current;
+}
+
+unsigned long rvd_inventory_generation(void)
+{
+    return generation;
 }
 
 int rvd_inventory_load(unsigned uid, char *reason, size_t size)
@@ -508,6 +514,7 @@ int rvd_inventory_load(unsigned uid, char *reason, size_t size)
         return -1;
     }
     current = loaded;
+    generation++;
     return 0;
 }
 
@@ -603,6 +610,7 @@ int rvd_inventory_reload(unsigned uid, int protocol, char *buf, size_t capacity)
         return out.used;
     }
     current = loaded;
+    generation++;
     put(&out, "{\"type\":\"reloaded\",\"compartments\":");
     put_entries(&out, &current, protocol);
     put(&out, "}");

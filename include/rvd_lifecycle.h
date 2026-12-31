@@ -22,6 +22,9 @@ void rvd_operation_end(const char *instance);
 /* `operation` is start, stop, pause or resume. */
 void rvd_podman_action(const char *container_id, const char *operation, rvd_lifecycle_reply *reply);
 
+/* `podman container update FIRST [SECOND] -- ID`. Returns 1 only when Podman answered with exactly the container ID. */
+int rvd_podman_update(const char *container_id, const char *first, const char *second);
+
 /* `operation` is start, resume, pause, stop or force-stop on the domain `uuid` at `uri`. `expected_domain_id` binds it to
  * one activation (-1 for none). Returns the Kotlin LIFECYCLE script's exit code: 0, 77 to 87, or 1; for 85, libvirt's
  * own message is in `text`. */

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "rvd_observe.h"
+#include "rvd_hostinfo.h"
 #include "rvd_providers.h"
 
 #include <errno.h>
@@ -135,7 +136,7 @@ static void fail(rvd_observation *out, rvd_obs_reply reply, int code, const char
 /* ----- Podman ----- */
 
 /* The Kotlin runningPodmanExecutionId: a digest of the container, the boot, and the process with its start time. */
-static void podman_execution(const char *container_id, long long pid, long long started_at, char out[65])
+void rvd_podman_execution_id(const char *container_id, long long pid, long long started_at, char out[65])
 {
     char path[64];
     char stat[1024];
@@ -186,15 +187,27 @@ static int whole_number(const char *text, long long *value)
     return errno == 0 && end != text && *end == '\0' && (text[0] == '-' || (text[0] >= '0' && text[0] <= '9'));
 }
 
-void rvd_observe_podman(const char *container_id, rvd_observation *out)
+#define PODMAN_INSPECT_FORMAT                                                                                           \
+    "{{.ID}} {{.State.Status}} {{.State.Pid}} {{.State.StartedAt.UnixNano}} "                                          \
+    "{{range .Mounts}}{{if eq .Type \"bind\"}}x{{break}}{{end}}{{end}}-"
+#define PODMAN_CGROUP_FORMAT " {{if .State.CgroupPath}}{{.State.CgroupPath}}{{else}}-{{end}}"
+
+static void observe_podman(const char *container_id, int extras, rvd_observation *out, rvd_podman_detail *detail)
 {
     memset(out, 0, sizeof *out);
     out->code = -1;
+    if (detail != NULL) {
+        memset(detail, 0, sizeof *detail);
+    }
+    const char *formats[] = {
+        PODMAN_INSPECT_FORMAT,
+        PODMAN_INSPECT_FORMAT PODMAN_CGROUP_FORMAT,
+        PODMAN_INSPECT_FORMAT PODMAN_CGROUP_FORMAT " {{.HostConfig.CpuShares}}",
+        PODMAN_INSPECT_FORMAT PODMAN_CGROUP_FORMAT " {{.HostConfig.CpuShares}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}",
+    };
     char *argv[] = {"/usr/bin/podman", "--remote=false", "container", "inspect", "--format",
-                    "{{.ID}} {{.State.Status}} {{.State.Pid}} {{.State.StartedAt.UnixNano}} "
-                    "{{range .Mounts}}{{if eq .Type \"bind\"}}x{{break}}{{end}}{{end}}-",
-                    "--", (char *)container_id, NULL};
-    char text[4097];
+                    (char *)formats[extras < 0 || extras > 3 ? 0 : extras], "--", (char *)container_id, NULL};
+    static _Thread_local char text[8193];
     size_t length;
     int code;
     int run = rvd_run(argv, 5000, text, sizeof text - 1, &length, &code);
@@ -250,11 +263,42 @@ void rvd_observe_podman(const char *container_id, rvd_observation *out)
     int running = strcmp(out->state, "running") == 0 || strcmp(out->state, "paused") == 0;
     int active = running || (pid_ok && pid > 0);
     if (running && pid_ok && pid > 0 && started_ok && started > 0) {
-        podman_execution(container_id, pid, started, out->execution);
+        rvd_podman_execution_id(container_id, pid, started, out->execution);
     }
     if (strcmp(fields[4], "x-") == 0) {
         rvd_residuals_add(active ? &out->residual : &out->planned_residual, RVD_HOST_FILESYSTEM_PASSTHROUGH);
     }
+    if (detail == NULL) {
+        return;
+    }
+    long long value;
+    detail->pid = pid_ok ? pid : 0;
+    if (pid_ok && out->execution[0] != '\0' && n > 5 && rvd_podman_cgroup_path_valid(container_id, fields[5])) {
+        detail->has_identity = 1;
+        snprintf(detail->cgroup, sizeof detail->cgroup, "%s", fields[5]);
+    }
+    if (n > 6 && whole_number(fields[6], &value) && (value == 0 || (value >= 2 && value <= 262144))) {
+        detail->has_cpu_shares = 1;
+        detail->cpu_shares = value;
+    }
+    if (n > 7 && whole_number(fields[7], &value) && value >= 0) {
+        detail->has_memory = 1;
+        detail->memory = value;
+    }
+    if (n > 8 && whole_number(fields[8], &value) && value >= -1) {
+        detail->has_combined = 1;
+        detail->combined = value;
+    }
+}
+
+void rvd_observe_podman(const char *container_id, rvd_observation *out)
+{
+    observe_podman(container_id, 0, out, NULL);
+}
+
+void rvd_observe_podman_detail(const char *container_id, int extras, rvd_observation *out, rvd_podman_detail *detail)
+{
+    observe_podman(container_id, extras, out, detail);
 }
 
 /* ----- integrated containers (Kotlin IntegratedContainer.kt) ----- */

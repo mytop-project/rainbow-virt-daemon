@@ -28,6 +28,7 @@ typedef struct {
     char *buf;
     size_t capacity;
     int used;
+    int start;  /* where this report began in buf */
 } output;
 
 static void put(output *out, const char *format, ...)
@@ -102,13 +103,20 @@ static int has_cgroup2_mount(const char *mounts)
     return 0;
 }
 
-typedef struct {
+struct rvd_cgroup {
+    /* the process whose membership chose the scope ("self" for the daemon) and what it was */
+    char proc[32];
     char *membership;
+    char *daemon_membership;  /* for a workload scope: the daemon's own, which must stay outside it */
+    char scope[4096];         /* the membership the candidates were computed from */
     char *paths[64];
     size_t count;
     char directory[PATH_MAX];
     identity id;
-} bound_cgroup;
+    char init_directory[PATH_MAX];
+    int has_init;
+    identity init_id;
+};
 
 static void free_paths(char **paths, size_t count)
 {
@@ -117,15 +125,30 @@ static void free_paths(char **paths, size_t count)
     }
 }
 
-static int still_current(const bound_cgroup *b)
+void rvd_cgroup_free(rvd_cgroup *b)
 {
-    char *membership = NULL, *mounts = NULL;
-    int same = read_bounded("/proc/self/cgroup", MAX_COUNTER_BYTES, &membership) == 0 &&
-               strcmp(membership, b->membership) == 0 &&
-               read_bounded("/proc/self/mountinfo", MAX_MOUNTINFO_BYTES, &mounts) == 0;
+    if (b != NULL) {
+        free(b->membership);
+        free(b->daemon_membership);
+        free_paths(b->paths, b->count);
+        free(b);
+    }
+}
+
+int rvd_cgroup_still_current(const rvd_cgroup *b)
+{
+    char path[64], *membership = NULL, *daemon = NULL, *mounts = NULL;
+    snprintf(path, sizeof path, "/proc/%s/cgroup", b->proc);
+    int same = read_bounded(path, MAX_COUNTER_BYTES, &membership) == 0 && strcmp(membership, b->membership) == 0;
+    if (same && b->daemon_membership != NULL) {
+        same = read_bounded("/proc/self/cgroup", MAX_COUNTER_BYTES, &daemon) == 0 && strcmp(daemon, b->daemon_membership) == 0;
+    }
+    same = same && read_bounded("/proc/self/mountinfo", MAX_MOUNTINFO_BYTES, &mounts) == 0;
     if (same) {
         char *paths[64];
-        size_t count = rvd_cgroup2_candidates(membership, mounts, paths, 64);
+        char scope[4200];
+        snprintf(scope, sizeof scope, "0::%s", b->scope);
+        size_t count = rvd_cgroup2_candidates(b->daemon_membership ? scope : membership, mounts, paths, 64);
         same = count == b->count;
         for (size_t i = 0; same && i < count; i++) {
             same = strcmp(paths[i], b->paths[i]) == 0;
@@ -133,10 +156,233 @@ static int still_current(const bound_cgroup *b)
         free_paths(paths, count);
         identity now;
         same = same && cgroup_identity(b->directory, &now) && now.dev == b->id.dev && now.ino == b->id.ino;
+        if (same && b->has_init) {
+            same = cgroup_identity(b->init_directory, &now) && now.dev == b->init_id.dev && now.ino == b->init_id.ino;
+        }
     }
     free(membership);
+    free(daemon);
     free(mounts);
     return same;
+}
+
+/* a + "/" + b into out, or "" when it does not fit. */
+static void join_path(char *out, size_t size, const char *a, const char *b)
+{
+    size_t la = strlen(a), lb = strlen(b);
+    if (la + 1 + lb >= size) {
+        out[0] = '\0';
+        return;
+    }
+    memcpy(out, a, la);
+    out[la] = '/';
+    memcpy(out + la + 1, b, lb + 1);
+}
+
+/* The directory of a candidate cgroup.controllers path. */
+static void parent_of(const char *path, char *out, size_t size)
+{
+    snprintf(out, size, "%s", path);
+    char *slash = strrchr(out, '/');
+    if (slash != NULL) {
+        *slash = '\0';
+    }
+    if (out[0] == '\0') {
+        snprintf(out, size, "/");
+    }
+}
+
+const char *rvd_cgroup_bind_self(rvd_cgroup **out, int *unsupported)
+{
+    *out = NULL;
+    *unsupported = 0;
+    rvd_cgroup *b = calloc(1, sizeof *b);
+    char *mounts = NULL;
+    if (b == NULL) {
+        return "CURRENT_CGROUP_NOT_VISIBLE";
+    }
+    snprintf(b->proc, sizeof b->proc, "self");
+    if (read_bounded("/proc/self/cgroup", MAX_COUNTER_BYTES, &b->membership) != 0 ||
+        read_bounded("/proc/self/mountinfo", MAX_MOUNTINFO_BYTES, &mounts) != 0) {
+        free(mounts);
+        rvd_cgroup_free(b);
+        return "CURRENT_CGROUP_NOT_VISIBLE";
+    }
+    if (!has_cgroup2_mount(mounts)) {
+        free(mounts);
+        rvd_cgroup_free(b);
+        *unsupported = 1;
+        return "CGROUP_V2_NOT_MOUNTED";
+    }
+    b->count = rvd_cgroup2_candidates(b->membership, mounts, b->paths, 64);
+    free(mounts);
+    for (size_t i = 0; i < b->count; i++) {
+        char directory[PATH_MAX];
+        parent_of(b->paths[i], directory, sizeof directory);
+        if (cgroup_identity(directory, &b->id)) {
+            snprintf(b->directory, sizeof b->directory, "%s", directory);
+            *out = b;
+            return NULL;
+        }
+    }
+    rvd_cgroup_free(b);
+    return "CURRENT_CGROUP_NOT_VISIBLE";
+}
+
+/* Kotlin cleanAbsoluteCgroupPath. */
+static int clean_cgroup_path(const char *path)
+{
+    if (strcmp(path, "/") == 0) {
+        return 1;
+    }
+    if (path[0] != '/' || strlen(path) > 4096) {
+        return 0;
+    }
+    for (const char *p = path + 1;;) {
+        size_t len = strcspn(p, "/");
+        if (len == 0 || (len == 1 && p[0] == '.') || (len == 2 && p[0] == '.' && p[1] == '.')) {
+            return 0;
+        }
+        for (size_t i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)p[i];
+            if (c <= ' ' || c == 0x7f) {
+                return 0;
+            }
+        }
+        if (p[len] == '\0') {
+            return 1;
+        }
+        p += len + 1;
+    }
+}
+
+int rvd_podman_cgroup_path_valid(const char *container_id, const char *path)
+{
+    if (strlen(container_id) != 64 || strspn(container_id, "0123456789abcdef") != 64 || !clean_cgroup_path(path)) {
+        return 0;
+    }
+    const char *last = strrchr(path, '/');
+    last = last ? last + 1 : path;
+    char a[96], b2[96];
+    snprintf(a, sizeof a, "libpod-%s.scope", container_id);
+    snprintf(b2, sizeof b2, "libpod-%s", container_id);
+    return strcmp(last, a) == 0 || strcmp(last, b2) == 0 || strcmp(last, container_id) == 0;
+}
+
+/* The one unified membership line of /proc/PID/cgroup text, or NULL. */
+static int unified_membership(const char *text, char *out, size_t size)
+{
+    int found = 0;
+    for (const char *line = text; *line;) {
+        size_t length = strcspn(line, "\n");
+        if (strncmp(line, "0::", 3) == 0) {
+            if (found || length - 3 >= size) {
+                return 0;
+            }
+            memcpy(out, line + 3, length - 3);
+            out[length - 3] = '\0';
+            found = 1;
+        }
+        line += length + (line[length] == '\n');
+    }
+    return found && clean_cgroup_path(out);
+}
+
+static int within_scope(const char *scope, const char *membership)
+{
+    size_t n = strlen(scope);
+    return clean_cgroup_path(scope) && strcmp(scope, "/") != 0 && clean_cgroup_path(membership) &&
+           (strcmp(membership, scope) == 0 || (strncmp(membership, scope, n) == 0 && membership[n] == '/'));
+}
+
+const char *rvd_cgroup_bind_podman(const char *container_id, long long pid, const char *cgroup_path, rvd_cgroup **out,
+                                   int *unsupported)
+{
+    *out = NULL;
+    *unsupported = 0;
+    if (!rvd_podman_cgroup_path_valid(container_id, cgroup_path) || pid <= 0) {
+        return "EXECUTION_BINDING_UNVERIFIED";
+    }
+    rvd_cgroup *b = calloc(1, sizeof *b);
+    char *mounts = NULL, path[64];
+    if (b == NULL) {
+        return "EXECUTION_BINDING_UNVERIFIED";
+    }
+    snprintf(b->proc, sizeof b->proc, "%lld", pid);
+    snprintf(path, sizeof path, "/proc/%lld/cgroup", pid);
+    if (read_bounded(path, MAX_COUNTER_BYTES, &b->membership) != 0 ||
+        read_bounded("/proc/self/cgroup", MAX_COUNTER_BYTES, &b->daemon_membership) != 0 ||
+        read_bounded("/proc/self/mountinfo", MAX_MOUNTINFO_BYTES, &mounts) != 0) {
+        free(mounts);
+        rvd_cgroup_free(b);
+        return "EXECUTION_BINDING_UNVERIFIED";
+    }
+    char actual[4200], daemon[4200];
+    if (!unified_membership(b->membership, actual, sizeof actual) || !within_scope(cgroup_path, actual) ||
+        !unified_membership(b->daemon_membership, daemon, sizeof daemon) || within_scope(cgroup_path, daemon)) {
+        free(mounts);
+        rvd_cgroup_free(b);
+        return "EXECUTION_BINDING_UNVERIFIED";
+    }
+    if (!has_cgroup2_mount(mounts)) {
+        free(mounts);
+        rvd_cgroup_free(b);
+        *unsupported = 1;
+        return "CGROUP_V2_NOT_MOUNTED";
+    }
+    snprintf(b->scope, sizeof b->scope, "%s", cgroup_path);
+    char scope[4200];
+    snprintf(scope, sizeof scope, "0::%s", cgroup_path);
+    b->count = rvd_cgroup2_candidates(scope, mounts, b->paths, 64);
+    free(mounts);
+    int matched = 0;
+    for (size_t i = 0; i < b->count; i++) {
+        char directory[PATH_MAX];
+        identity id;
+        parent_of(b->paths[i], directory, sizeof directory);
+        if (!cgroup_identity(directory, &id)) {
+            continue;
+        }
+        if (!matched) {
+            snprintf(b->directory, sizeof b->directory, "%s", directory);
+            b->id = id;
+            matched = 1;
+        } else if (id.dev != b->id.dev || id.ino != b->id.ino) {
+            rvd_cgroup_free(b); /* two views of the scope that are not the same directory */
+            return "EXECUTION_BINDING_UNVERIFIED";
+        }
+    }
+    if (!matched) {
+        rvd_cgroup_free(b);
+        return "CURRENT_CGROUP_NOT_VISIBLE";
+    }
+    /* The init process can live in a subgroup of the scope; its own limits are read there. */
+    const char *rest = actual + strlen(cgroup_path);
+    while (*rest == '/') {
+        rest++;
+    }
+    if (*rest) {
+        join_path(b->init_directory, sizeof b->init_directory, b->directory, rest);
+    } else {
+        memcpy(b->init_directory, b->directory, sizeof b->init_directory);
+    }
+    b->has_init = cgroup_identity(b->init_directory, &b->init_id);
+    *out = b;
+    return NULL;
+}
+
+int rvd_cgroup_read(const rvd_cgroup *b, const char *file, int init, char **text)
+{
+    *text = NULL;
+    if (init && !b->has_init) {
+        return -2;
+    }
+    char path[PATH_MAX + 64];
+    join_path(path, sizeof path, init ? b->init_directory : b->directory, file);
+    if (path[0] == '\0') {
+        return -1;
+    }
+    return read_bounded(path, MAX_COUNTER_BYTES, text);
 }
 
 /* ----- readings ----- */
@@ -375,12 +621,10 @@ static int put_pressure(output *out, const char *text)
 
 typedef int (*parser)(output *, const char *);
 
-static void put_counter(output *out, const bound_cgroup *b, const char *file, parser parse)
+static void put_counter(output *out, const rvd_cgroup *b, const char *file, parser parse)
 {
-    char path[PATH_MAX + 32];
-    snprintf(path, sizeof path, "%s/%s", b->directory, file);
     char *text = NULL;
-    int read = read_bounded(path, MAX_COUNTER_BYTES, &text);
+    int read = rvd_cgroup_read(b, file, 0, &text);
     if (read == -ENOENT) {
         put_absent(out, UNSUPPORTED, "COUNTER_NOT_EXPOSED");
     } else if (read != 0) {
@@ -395,8 +639,12 @@ static void put_counter(output *out, const bound_cgroup *b, const char *file, pa
     free(text);
 }
 
-static void put_scopes(output *out)
+static void put_scopes(output *out, int daemon)
 {
+    if (!daemon) {
+        put(out, ",\"workloadScopes\":[]}");
+        return;
+    }
     put(out, ",\"workloadScopes\":[{\"kind\":\"NATIVE_PROCESS\",\"state\":\"UNAVAILABLE\","
              "\"reason\":\"EXECUTION_BINDING_UNVERIFIED\"},{\"kind\":\"CONTAINER\",\"state\":\"UNAVAILABLE\","
              "\"reason\":\"EXECUTION_BINDING_UNVERIFIED\"},{\"kind\":\"VIRTUAL_MACHINE\",\"state\":\"UNAVAILABLE\","
@@ -404,81 +652,63 @@ static void put_scopes(output *out)
              "\"reason\":\"SYSTEM_AUTHORITY_REQUIRED\"}]}");
 }
 
-static void put_empty(output *out, reading_state state, const char *reason)
+static void put_empty(output *out, int daemon, reading_state state, const char *reason)
 {
-    out->used = 0;
-    put(out, "{\"scope\":\"CURRENT_DAEMON_CGROUP_AGGREGATE\",\"authority\":\"READ_ONLY\"");
+    out->used = out->start;
+    put(out, "{\"scope\":\"%s\",\"authority\":\"READ_ONLY\"",
+        daemon ? "CURRENT_DAEMON_CGROUP_AGGREGATE" : "ENROLLED_PODMAN_CGROUP_AGGREGATE");
     static const char *const fields[] = {"cpu", "memoryEvents", "memoryCurrentBytes", "cpuPressure", "memoryPressure",
                                          "ioPressure"};
     for (size_t i = 0; i < 6; i++) {
         put(out, ",\"%s\":", fields[i]);
         put_absent(out, state, reason);
     }
-    put_scopes(out);
+    put_scopes(out, daemon);
+}
+
+int rvd_cgroup_report(const rvd_cgroup *b, int daemon, char *buf, size_t capacity, size_t at, int *membership_changed)
+{
+    output out = {buf, capacity, (int)at, (int)at};
+    *membership_changed = 0;
+    if (!rvd_cgroup_still_current(b)) {
+        *membership_changed = 1;
+        put_empty(&out, daemon, UNAVAILABLE, "MEMBERSHIP_CHANGED");
+        return out.used;
+    }
+    put(&out, "{\"scope\":\"%s\",\"authority\":\"READ_ONLY\",\"cpu\":",
+        daemon ? "CURRENT_DAEMON_CGROUP_AGGREGATE" : "ENROLLED_PODMAN_CGROUP_AGGREGATE");
+    put_counter(&out, b, "cpu.stat", put_cpu);
+    put(&out, ",\"memoryEvents\":");
+    put_counter(&out, b, "memory.events", put_memory_events);
+    put(&out, ",\"memoryCurrentBytes\":");
+    put_counter(&out, b, "memory.current", put_memory_current);
+    put(&out, ",\"cpuPressure\":");
+    put_counter(&out, b, "cpu.pressure", put_pressure);
+    put(&out, ",\"memoryPressure\":");
+    put_counter(&out, b, "memory.pressure", put_pressure);
+    put(&out, ",\"ioPressure\":");
+    put_counter(&out, b, "io.pressure", put_pressure);
+    put_scopes(&out, daemon);
+    /* Membership and directory identity are checked before and after the batch. */
+    if (out.used >= 0 && !rvd_cgroup_still_current(b)) {
+        *membership_changed = 1;
+        put_empty(&out, daemon, UNAVAILABLE, "MEMBERSHIP_CHANGED");
+    }
+    return out.used;
 }
 
 int rvd_resource_observations_reply(char *buf, size_t capacity)
 {
-    output out = {buf, capacity, 0};
-    bound_cgroup b;
-    memset(&b, 0, sizeof b);
-    char *mounts = NULL;
-    if (read_bounded("/proc/self/cgroup", MAX_COUNTER_BYTES, &b.membership) != 0 ||
-        read_bounded("/proc/self/mountinfo", MAX_MOUNTINFO_BYTES, &mounts) != 0) {
-        free(b.membership);
-        free(mounts);
-        put_empty(&out, UNAVAILABLE, "CURRENT_CGROUP_NOT_VISIBLE");
+    output out = {buf, capacity, 0, 0};
+    rvd_cgroup *b = NULL;
+    int unsupported = 0;
+    const char *missing = rvd_cgroup_bind_self(&b, &unsupported);
+    if (missing != NULL) {
+        put_empty(&out, 1, unsupported ? UNSUPPORTED : UNAVAILABLE, missing);
         return out.used;
     }
-    if (!has_cgroup2_mount(mounts)) {
-        free(b.membership);
-        free(mounts);
-        put_empty(&out, UNSUPPORTED, "CGROUP_V2_NOT_MOUNTED");
-        return out.used;
-    }
-    b.count = rvd_cgroup2_candidates(b.membership, mounts, b.paths, 64);
-    free(mounts);
-    int found = 0;
-    for (size_t i = 0; i < b.count && !found; i++) {
-        char directory[PATH_MAX];
-        snprintf(directory, sizeof directory, "%s", b.paths[i]);
-        char *slash = strrchr(directory, '/');
-        if (slash == NULL) {
-            continue;
-        }
-        *slash = '\0';
-        if (directory[0] == '\0') {
-            snprintf(directory, sizeof directory, "/");
-        }
-        if (cgroup_identity(directory, &b.id)) {
-            snprintf(b.directory, sizeof b.directory, "%s", directory);
-            found = 1;
-        }
-    }
-    if (!found) {
-        put_empty(&out, UNAVAILABLE, "CURRENT_CGROUP_NOT_VISIBLE");
-    } else if (!still_current(&b)) {
-        put_empty(&out, UNAVAILABLE, "MEMBERSHIP_CHANGED");
-    } else {
-        put(&out, "{\"scope\":\"CURRENT_DAEMON_CGROUP_AGGREGATE\",\"authority\":\"READ_ONLY\",\"cpu\":");
-        put_counter(&out, &b, "cpu.stat", put_cpu);
-        put(&out, ",\"memoryEvents\":");
-        put_counter(&out, &b, "memory.events", put_memory_events);
-        put(&out, ",\"memoryCurrentBytes\":");
-        put_counter(&out, &b, "memory.current", put_memory_current);
-        put(&out, ",\"cpuPressure\":");
-        put_counter(&out, &b, "cpu.pressure", put_pressure);
-        put(&out, ",\"memoryPressure\":");
-        put_counter(&out, &b, "memory.pressure", put_pressure);
-        put(&out, ",\"ioPressure\":");
-        put_counter(&out, &b, "io.pressure", put_pressure);
-        put_scopes(&out);
-        /* Membership and directory identity are checked before and after the batch. */
-        if (out.used >= 0 && !still_current(&b)) {
-            put_empty(&out, UNAVAILABLE, "MEMBERSHIP_CHANGED");
-        }
-    }
-    free(b.membership);
-    free_paths(b.paths, b.count);
-    return out.used;
+    int changed;
+    int length = rvd_cgroup_report(b, 1, buf, capacity, 0, &changed);
+    rvd_cgroup_free(b);
+    return length;
 }

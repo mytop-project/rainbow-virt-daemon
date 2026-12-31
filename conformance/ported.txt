@@ -68,3 +68,6 @@ vm/resume
 vm/execution-stale
 vm/stop-stale-execution
 vm/inspect-after-unbound-force-stop
+box/resources-running
+box/cpu-plan-running
+box/memory-plan-unlimited

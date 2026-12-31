@@ -50,6 +50,8 @@ int rvd_inventory_read(unsigned uid, int require_file, rvd_inventory *out, char 
 /* The daemon's current inventory, loaded at start and replaced by reload-inventory. */
 const rvd_inventory *rvd_inventory_current(void);
 int rvd_inventory_load(unsigned uid, char *reason, size_t reason_size);
+/* Changes each time the inventory is loaded or reloaded: a plan made before a reload no longer applies. */
+unsigned long rvd_inventory_generation(void);
 
 /* Writes the `compartments` reply for a client of `protocol` into `buf`. Returns its length or -1. */
 int rvd_inventory_render(const rvd_inventory *inventory, int protocol, char *buf, size_t capacity);

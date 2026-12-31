@@ -59,6 +59,25 @@ typedef struct {
 /* Rootless Podman: `podman container inspect` with the Kotlin format, and the execution ID derived from the process. */
 void rvd_observe_podman(const char *container_id, rvd_observation *out);
 
+/* What a resource inspect adds (Kotlin RootlessPodman.decodeObservation). */
+typedef struct {
+    long long pid;
+    int has_identity;        /* a running execution and a cgroup path that names this container */
+    char cgroup[4097];
+    int has_cpu_shares;
+    long long cpu_shares;    /* 0, or 2 to 262144 */
+    int has_memory;
+    long long memory;        /* bytes, 0 for none */
+    int has_combined;
+    long long combined;      /* memory and swap together, -1 for unlimited */
+} rvd_podman_detail;
+
+/* A Podman inspect that also asks for the cgroup path (extras 1), the CPU shares (2) and the memory limits (3). */
+void rvd_observe_podman_detail(const char *container_id, int extras, rvd_observation *out, rvd_podman_detail *detail);
+
+/* The Kotlin runningPodmanExecutionId: a digest of the container, the boot and its process with its start time, or "". */
+void rvd_podman_execution_id(const char *container_id, long long pid, long long started_at, char out[65]);
+
 /* An integrated container: the Podman observation plus what its configuration shares with the host. */
 void rvd_observe_integrated(const char *container_id, rvd_observation *out);
 
