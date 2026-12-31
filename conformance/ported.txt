@@ -17,3 +17,12 @@ policy/
 inventory/compartments-p1
 inventory/compartments-p2
 inventory/reload
+inventory/statuses-stopped-p1
+inventory/statuses-stopped-p2
+inspect/
+errors/unknown-compartment
+errors/wrong-runtime
+errors/start-no-runtime
+errors/unknown-verb
+errors/execution-on-container
+vm/force-stop-unbound

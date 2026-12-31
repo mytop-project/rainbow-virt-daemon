@@ -2,6 +2,7 @@
 
 #include "rvd_compat.h"
 #include "rvd_inventory.h"
+#include "rvd_providers.h"
 
 #include <fcntl.h>
 #include <stdarg.h>
@@ -299,6 +300,243 @@ static int legacy(const char *command, output *out)
     return out->used;
 }
 
+
+/* ----- compartment states and lifecycle checks (Kotlin compartmentStatuses, compartmentLifecycle) ----- */
+
+static int is_podman(rvd_kind kind)
+{
+    return kind == RVD_KIND_ROOTLESS_PODMAN || kind == RVD_KIND_INTEGRATED_CONTAINER;
+}
+
+static const char *libvirt_uri(rvd_kind kind)
+{
+    return kind == RVD_KIND_LIBVIRT_QEMU_SYSTEM ? "qemu:///system" : "qemu:///session";
+}
+
+static int statuses(int protocol, output *out)
+{
+    const rvd_inventory *inventory = rvd_inventory_current();
+    static rvd_state groups[4][RVD_STATE_MAX];
+    size_t counts[4] = {0, 0, 0, 0};
+    for (size_t i = 0; i < inventory->count; i++) {
+        const rvd_compartment *c = &inventory->entries[i];
+        if (rvd_kind_min_protocol(c->kind) > protocol || counts[c->kind] >= RVD_STATE_MAX) {
+            continue;
+        }
+        rvd_state *slot = &groups[c->kind][counts[c->kind]++];
+        memset(slot, 0, sizeof *slot);
+        strcpy(slot->instance, c->instance);
+    }
+    rvd_podman_states(groups[RVD_KIND_ROOTLESS_PODMAN], counts[RVD_KIND_ROOTLESS_PODMAN]);
+    rvd_podman_states(groups[RVD_KIND_INTEGRATED_CONTAINER], counts[RVD_KIND_INTEGRATED_CONTAINER]);
+    rvd_libvirt_states("qemu:///session", groups[RVD_KIND_LIBVIRT_QEMU_SESSION], counts[RVD_KIND_LIBVIRT_QEMU_SESSION]);
+    rvd_libvirt_states("qemu:///system", groups[RVD_KIND_LIBVIRT_QEMU_SYSTEM], counts[RVD_KIND_LIBVIRT_QEMU_SYSTEM]);
+    put(out, "[");
+    const char *separator = "";
+    for (size_t i = 0; i < inventory->count; i++) {
+        const rvd_compartment *c = &inventory->entries[i];
+        if (rvd_kind_min_protocol(c->kind) > protocol) {
+            continue;
+        }
+        const char *state = NULL;
+        for (size_t k = 0; k < counts[c->kind]; k++) {
+            if (strcmp(groups[c->kind][k].instance, c->instance) == 0 && groups[c->kind][k].state[0] != '\0') {
+                state = groups[c->kind][k].state;
+            }
+        }
+        put(out, "%s{\"id\":", separator);
+        put_string(out, c->id);
+        put(out, ",\"name\":");
+        put_string(out, c->name);
+        put(out, ",\"runtime\":{\"backend\":\"%s\",\"instanceId\":\"%s\"},\"state\":", rvd_kind_name(c->kind), c->instance);
+        if (state != NULL) {
+            put(out, "\"%s\"}", state);
+        } else {
+            put(out, "null}");
+        }
+        separator = ",";
+    }
+    put(out, "]");
+    return out->used;
+}
+
+static void lifecycle_invalid(output *out, const char *reason)
+{
+    put(out, "{\"type\":\"invalid\",\"reason\":");
+    put_string(out, reason);
+    put(out, "}");
+}
+
+static void lifecycle_failed(output *out, const char *reason, int code)
+{
+    put(out, "{\"type\":\"failed\",\"reason\":");
+    put_string(out, reason);
+    if (code >= 0) {
+        put(out, ",\"exitCode\":%d}", code);
+    } else {
+        put(out, ",\"exitCode\":null}");
+    }
+}
+
+/* Podman's inspect, read as the Kotlin RootlessPodman did. */
+static void inspect_podman(const rvd_compartment *c, output *out)
+{
+    char *argv[] = {"/usr/bin/podman", "--remote=false", "container", "inspect", "--format",
+                    "{{.ID}} {{.State.Status}} {{.State.Pid}} {{.State.StartedAt.UnixNano}} "
+                    "{{range .Mounts}}{{if eq .Type \"bind\"}}x{{break}}{{end}}{{end}}-",
+                    "--", (char *)c->instance, NULL};
+    char text[4097];
+    size_t length;
+    int code;
+    int run = rvd_run(argv, 5000, text, sizeof text - 1, &length, &code);
+    if (run == RVD_RUN_NOT_STARTED || run == RVD_RUN_FAILED) {
+        put(out, "{\"type\":\"unavailable\",\"reason\":\"Could not start the local Podman provider\"}");
+        return;
+    }
+    if (run == RVD_RUN_TIMED_OUT) {
+        lifecycle_failed(out, "Podman timed out. The runtime state is unconfirmed", -1);
+        return;
+    }
+    if (run == RVD_RUN_TOO_LONG) {
+        lifecycle_failed(out, "Podman exceeded the output limit", -1);
+        return;
+    }
+    if (code != 0) {
+        lifecycle_failed(out, "Podman could not inspect this container. Check that the configured ID exists in the service "
+                              "user's rootless Podman store", code);
+        return;
+    }
+    text[length] = '\0';
+    while (length > 0 && (text[length - 1] == '\n' || text[length - 1] == ' ' || text[length - 1] == '\r')) {
+        text[--length] = '\0';
+    }
+    /* ID STATE PID STARTED MOUNTS, with an optional extra field or two from newer Podman */
+    char *fields[10];
+    size_t n = 0;
+    for (char *p = text; n < 10;) {
+        fields[n++] = p;
+        char *space = strchr(p, ' ');
+        if (space == NULL) {
+            break;
+        }
+        *space = '\0';
+        p = space + 1;
+    }
+    if (!(n == 5 || n == 6 || n == 7 || n == 9) || strcmp(fields[0], c->instance) != 0 ||
+        !rvd_state_name(fields[1], strlen(fields[1])) || (strcmp(fields[4], "-") != 0 && strcmp(fields[4], "x-") != 0)) {
+        lifecycle_failed(out, "Podman returned an invalid runtime observation", -1);
+        return;
+    }
+    put(out, "{\"type\":\"completed\",\"operation\":\"inspect\",\"containerId\":\"%s\",\"state\":\"%s\"}", c->instance,
+        fields[1]);
+}
+
+static void inspect_vm(const rvd_compartment *c, output *out)
+{
+    char state[33];
+    int missing;
+    if (rvd_libvirt_domain_state(libvirt_uri(c->kind), c->instance, state, sizeof state, &missing) != 0) {
+        lifecycle_failed(out, c->kind == RVD_KIND_LIBVIRT_QEMU_SYSTEM
+                                  ? "The libvirt QEMU operation failed. Check that python3-libvirt is installed and that "
+                                    "libvirt's own authorization lets this user open qemu:///system (polkit, or membership "
+                                    "of the group that owns /run/libvirt/libvirt-sock). Nothing is run as root for you. "
+                                    "Check that the domain UUID exists"
+                                  : "The libvirt QEMU operation failed. Check that python3-libvirt is installed and the "
+                                    "service user can open qemu:///session. Check that the domain UUID exists",
+                         1);
+        return;
+    }
+    put(out, "{\"type\":\"completed\",\"operation\":\"inspect\",\"containerId\":\"%s\",\"state\":\"%s\"}", c->instance,
+        state);
+}
+
+/* compartment-VERB ID [RUNTIME [EXECUTION]]: the Kotlin checks, in its order, then inspect; the verbs that act are J4c. */
+static int compartment_lifecycle(const char *command, int protocol, output *out)
+{
+    const char *space = strchr(command, ' ');
+    const char *rest = space ? space + 1 : "";
+    char fields[3][232];
+    size_t n = 0;
+    /* split(' ', limit = 3): the third field keeps any further spaces */
+    while (n < 3) {
+        const char *next = n < 2 ? strchr(rest, ' ') : NULL;
+        size_t length = next ? (size_t)(next - rest) : strlen(rest);
+        if (length >= sizeof fields[n]) {
+            length = sizeof fields[n] - 1;
+        }
+        memcpy(fields[n], rest, length);
+        fields[n][length] = '\0';
+        n++;
+        if (next == NULL) {
+            break;
+        }
+        rest = next + 1;
+    }
+    char verb[64];
+    size_t verb_length = (size_t)(space ? space - command : (long)strlen(command)) - strlen("compartment-");
+    if (verb_length >= sizeof verb) {
+        verb_length = sizeof verb - 1;
+    }
+    memcpy(verb, command + strlen("compartment-"), verb_length);
+    verb[verb_length] = '\0';
+    const rvd_compartment *c = rvd_inventory_find(fields[0], protocol);
+    if (c == NULL) {
+        lifecycle_invalid(out, "Unknown compartment ID");
+        return out->used;
+    }
+    if (n > 1 && strcmp(fields[1], c->instance) != 0) {
+        lifecycle_invalid(out, "The selected workload differs from the enrolled runtime. Refresh the compartment list.");
+        return out->used;
+    }
+    int vm = !is_podman(c->kind);
+    int bindable = strcmp(verb, "pause") == 0 || strcmp(verb, "resume") == 0 || strcmp(verb, "stop") == 0 ||
+                   strcmp(verb, "force-stop") == 0;
+    if (n > 2 && (!vm || !bindable || !full_container_id(fields[2]))) {
+        lifecycle_invalid(out, "Execution binding is available only for VM pause, resume, and stop");
+        return out->used;
+    }
+    if (strcmp(verb, "inspect") != 0 && n < 2) {
+        char reason[96];
+        snprintf(reason, sizeof reason, "%s requires the expected runtime ID", verb);
+        lifecycle_invalid(out, reason);
+        return out->used;
+    }
+    if (n > 2 && vm && strcmp(verb, "resume") != 0) {
+        return RVD_COMPAT_NOT_PORTED; /* an observed VM mutation */
+    }
+    if (strcmp(verb, "pause") == 0 || strcmp(verb, "resume") == 0 || strcmp(verb, "start") == 0 ||
+        strcmp(verb, "stop") == 0) {
+        return RVD_COMPAT_NOT_PORTED;
+    }
+    if (strcmp(verb, "inspect") == 0) {
+        if (vm) {
+            inspect_vm(c, out);
+        } else {
+            inspect_podman(c, out);
+        }
+        return out->used;
+    }
+    lifecycle_invalid(out, "Expected compartment-start, compartment-inspect, compartment-stop, compartment-pause, or "
+                           "compartment-resume");
+    return out->used;
+}
+
+/* The compartment- requests Kotlin answered outside the lifecycle checks. */
+static int separate_compartment_request(const char *command)
+{
+    static const char *const words[] = {"compartment-display", "compartment-console", "compartment-memory-plan",
+                                        "compartment-memory-apply", "compartment-cpu-plan", "compartment-cpu-apply",
+                                        "compartment-resource-observations", "compartment-execution-current",
+                                        "compartment-distrobox", "compartment-enter", "compartment-vm-config",
+                                        "compartment-capabilities"};
+    for (size_t i = 0; i < sizeof words / sizeof words[0]; i++) {
+        if (word_is(command, words[i])) {
+            return 1;
+        }
+    }
+    return strcmp(command, "compartment-statuses") == 0;
+}
+
 /* ----- the table ----- */
 
 /* Kotlin answered these only when they were the whole command. */
@@ -344,6 +582,7 @@ int rvd_compat_answers(const char *command)
 {
     if (strcmp(command, "daemon-capabilities") == 0 || strcmp(command, "managed-container") == 0 ||
         strcmp(command, "compartments") == 0 || strcmp(command, "reload-inventory") == 0 ||
+        strcmp(command, "compartment-statuses") == 0 || word_is(command, "compartment-inspect") ||
         word_is(command, "resource-policy-preview")) {
         return 1;
     }
@@ -374,6 +613,12 @@ int rvd_compat_reply(const char *command, int protocol, char *buf, size_t capaci
     }
     if (starts_with(command, "desktop-")) {
         return desktop(command, &out);
+    }
+    if (strcmp(command, "compartment-statuses") == 0) {
+        return statuses(protocol, &out);
+    }
+    if (starts_with(command, "compartment-") && !separate_compartment_request(command)) {
+        return compartment_lifecycle(command, protocol, &out);
     }
     if (exact_read(command) || starts_with(command, "compartment-")) {
         return RVD_COMPAT_NOT_PORTED;

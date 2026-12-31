@@ -16,7 +16,7 @@ pkg_check_modules(CRYPTO REQUIRED IMPORTED_TARGET "libcrypto >= 3.0")
 pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET "json-c >= 0.15")
 
 add_library(rvd STATIC src/version.c src/request.c src/reply.c src/caller.c src/policy.c src/server.c src/events.c
-            src/libvirt.c src/audit.c src/jobs.c src/compat.c src/inventory.c)
+            src/libvirt.c src/audit.c src/jobs.c src/compat.c src/inventory.c src/providers.c)
 target_include_directories(rvd PUBLIC include)
 target_link_libraries(rvd PUBLIC PkgConfig::LIBVIRT PkgConfig::CRYPTO PkgConfig::JSONC Threads::Threads)
 
