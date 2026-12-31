@@ -53,9 +53,10 @@ static void read_identity_files(rvd_caller *out)
         out->exe[0] = '\0';
     }
     /* The kernel gives a process's /proc files to root when the process is not dumpable. For a caller that is not root
-     * itself, root ownership of its /proc directory is that signal. */
+     * itself, root ownership of one of those files is that signal. Not the /proc/PID directory itself: the kernel leaves
+     * that directory with the process's own uid whatever its dumpable state (task_dump_owner in fs/proc/base.c). */
     struct stat info;
-    snprintf(path, sizeof path, "/proc/%d", out->pid);
+    snprintf(path, sizeof path, "/proc/%d/stat", out->pid);
     out->nondumpable = out->uid != 0 && stat(path, &info) == 0 && info.st_uid == 0;
     snprintf(path, sizeof path, "/proc/%d/cgroup", out->pid);
     int fd = open(path, O_RDONLY | O_CLOEXEC);

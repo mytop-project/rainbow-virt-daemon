@@ -124,7 +124,7 @@ int main(void)
         close(pair[1]);
     }
     rvd_trust_rule rule = {self.exe, self.cgroup, RVD_CLASS_SHELL, 1};
-    rvd_serve_options options = {path, -1, 0, 0, &rule, 1, rvd_events_fd()};
+    rvd_serve_options options = {path, -1, 0, 0, &rule, 1, rvd_events_fd(), 0};
     pthread_t server;
     check(self.exe[0] && self.cgroup[0] && pthread_create(&server, NULL, serve, &options) == 0, "the server starts");
 

@@ -120,7 +120,7 @@ int main(void)
     /* A framed subscriber on the real socket loop. */
     char path[108];
     snprintf(path, sizeof path, "/tmp/rvd-libvirt-%ld.sock", (long)getpid());
-    rvd_serve_options options = {path, -1, 0, 0, NULL, 0, events};
+    rvd_serve_options options = {path, -1, 0, 0, NULL, 0, events, 0};
     pthread_t server;
     check(pthread_create(&server, NULL, serve, &options) == 0, "the server thread starts");
     int fd = -1;
