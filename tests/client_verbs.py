@@ -78,7 +78,7 @@ expect("set-requirements refuses another runtime",
        failed_with(ask("set-requirements", "conf-box", "ROOTLESS_PODMAN", INTEGRATED),
                    "bound to a different runtime. Refresh the compartment list before changing its requirements."), None)
 expect("set-requirements wants one rule with --add",
-       failed_with(ask("set-requirements", "conf-box", "ROOTLESS_PODMAN", BOX, "--add", "A", "B"),
+       failed_with(ask("set-requirements", "conf-box", "ROOTLESS_PODMAN", BOX, "--add", "A", "B", "C"),
                    "Specify exactly one rule with --add or --remove"), None)
 expect("set-requirements names an unknown rule",
        failed_with(ask("set-requirements", "conf-box", "ROOTLESS_PODMAN", BOX, "--require", "FAST"),
@@ -111,7 +111,9 @@ expect("enroll adds the entry", r == {"compartmentId": "conf-extra", "instanceId
                                        "runtime": {"backend": "ROOTLESS_PODMAN", "instanceId": extra},
                                        "requiredGuarantees": ["MEDIATED_FILES"]}, r)
 r = ask("reload-inventory")
-expect("the daemon reads the written file", r.get("type") == "reloaded" and len(r.get("compartments", [])) == 4, r)
+# protocol 1 leaves the integrated container out
+expect("the daemon reads the written file", r.get("type") == "reloaded"
+       and [c["id"] for c in r.get("compartments", [])] == ["conf-vm", "conf-box", "conf-extra"], r)
 
 # unenroll
 expect("unenroll refuses another runtime",
