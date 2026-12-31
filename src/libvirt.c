@@ -37,6 +37,14 @@ int rvd_libvirt_uri_allowed(const char *uri)
     return strcmp(uri, "qemu:///session") == 0 || strcmp(uri, "qemu:///system") == 0 || strcmp(uri, "test:///default") == 0;
 }
 
+/* Copies a NUL-terminated string into a fixed field, cutting it at the field's size. */
+static void copy_text(char *field, size_t size, const char *text)
+{
+    size_t length = strnlen(text, size - 1);
+    memcpy(field, text, length);
+    field[length] = '\0';
+}
+
 static void quiet(void *opaque, virErrorPtr error)
 {
     (void)opaque;
@@ -54,25 +62,25 @@ static void publish_connection(const entry *e, const char *state)
     rvd_event event;
     memset(&event, 0, sizeof event);
     event.kind = RVD_EV_CONNECTION;
-    snprintf(event.connection, sizeof event.connection, "%s", e->uri);
-    snprintf(event.state, sizeof event.state, "%s", state);
-    snprintf(event.reason, sizeof event.reason, "%s", e->reason);
+    copy_text(event.connection, sizeof event.connection, e->uri);
+    copy_text(event.state, sizeof event.state, state);
+    copy_text(event.reason, sizeof event.reason, e->reason);
     rvd_events_publish(&event);
 }
 
 static void fill_domain(rvd_event *event, virConnectPtr conn, virDomainPtr dom)
 {
     (void)conn;
-    for (size_t i = 0; i < entry_count; i++) {
+    for (size_t i = 0; i < entry_count && i < RVD_LIBVIRT_MAX; i++) {
         if (entries[i].conn == conn) {
-            snprintf(event->connection, sizeof event->connection, "%s", entries[i].uri);
+            copy_text(event->connection, sizeof event->connection, entries[i].uri);
         }
     }
     if (virDomainGetUUIDString(dom, event->uuid) != 0) {
         event->uuid[0] = '\0';
     }
     const char *name = virDomainGetName(dom);
-    snprintf(event->name, sizeof event->name, "%s", name ? name : "");
+    copy_text(event->name, sizeof event->name, name ? name : "");
 }
 
 static const char *lifecycle_word(int kind)
@@ -112,7 +120,7 @@ static int on_lifecycle(virConnectPtr conn, virDomainPtr dom, int kind, int deta
     pthread_mutex_lock(&lock);
     fill_domain(&event, conn, dom);
     pthread_mutex_unlock(&lock);
-    snprintf(event.state, sizeof event.state, "%s", lifecycle_word(kind));
+    copy_text(event.state, sizeof event.state, lifecycle_word(kind));
     event.detail = detail;
     rvd_events_publish(&event);
     return 0;
@@ -138,7 +146,7 @@ static void on_device(virConnectPtr conn, virDomainPtr dom, const char *alias, r
     pthread_mutex_lock(&lock);
     fill_domain(&event, conn, dom);
     pthread_mutex_unlock(&lock);
-    snprintf(event.device, sizeof event.device, "%s", alias ? alias : "");
+    copy_text(event.device, sizeof event.device, alias ? alias : "");
     rvd_events_publish(&event);
 }
 
@@ -240,7 +248,7 @@ static void tick(int timer, void *opaque)
     (void)timer;
     (void)opaque;
     pthread_mutex_lock(&lock);
-    for (size_t i = 0; i < entry_count; i++) {
+    for (size_t i = 0; i < entry_count && i < RVD_LIBVIRT_MAX; i++) {
         entry *e = &entries[i];
         if (e->closed && e->conn != NULL) {
             close_entry(e);
@@ -287,7 +295,7 @@ int rvd_libvirt_start(const char *const *uris, size_t count)
     entry_count = count;
     for (size_t i = 0; i < count; i++) {
         memset(&entries[i], 0, sizeof entries[i]);
-        snprintf(entries[i].uri, sizeof entries[i].uri, "%s", uris[i]);
+        copy_text(entries[i].uri, sizeof entries[i].uri, uris[i]);
         entries[i].state = STATE_CONNECTING;
         entries[i].backoff = 1;
         for (int k = 0; k < 4; k++) {
@@ -318,7 +326,7 @@ void rvd_libvirt_stop(void)
     pthread_join(loop_thread, NULL);
     virEventRemoveTimeout(tick_timer);
     pthread_mutex_lock(&lock);
-    for (size_t i = 0; i < entry_count; i++) {
+    for (size_t i = 0; i < entry_count && i < RVD_LIBVIRT_MAX; i++) {
         close_entry(&entries[i]);
     }
     entry_count = 0;
@@ -340,7 +348,7 @@ int rvd_libvirt_describe(char *buf, size_t capacity)
     }
     used = (size_t)n;
     pthread_mutex_lock(&lock);
-    for (size_t i = 0; i < entry_count; i++) {
+    for (size_t i = 0; i < entry_count && i < RVD_LIBVIRT_MAX; i++) {
         const entry *e = &entries[i];
         char reason[sizeof e->reason * 6];
         if (rvd_json_escape(e->reason, reason, sizeof reason) < 0) {
@@ -369,7 +377,7 @@ virConnectPtr rvd_libvirt_connection(const char *uri)
 {
     virConnectPtr found = NULL;
     pthread_mutex_lock(&lock);
-    for (size_t i = 0; i < entry_count; i++) {
+    for (size_t i = 0; i < entry_count && i < RVD_LIBVIRT_MAX; i++) {
         if (strcmp(entries[i].uri, uri) == 0 && entries[i].conn != NULL && !entries[i].closed) {
             found = entries[i].conn;
             virConnectRef(found);
