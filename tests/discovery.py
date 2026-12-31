@@ -72,7 +72,8 @@ def check(path):
         {k: v for k, v in hello.items() if k != "operations"}, callerClass="shell")
     assert set(trusted["operations"]) == set(hello["operations"]) | {"audit", "audit-verify", "job-cancel", "job-get", "jobs"}
     assert providers == catalog
-    assert action == {"error": codes["UNSUPPORTED_OPERATION"]}
+    # A trusted caller gets the Kotlin daemon's check before any lifecycle verb acts.
+    assert action == {"type": "invalid", "reason": "Unknown compartment ID"}
 
 
 with tempfile.TemporaryDirectory() as directory:
