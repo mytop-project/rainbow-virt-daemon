@@ -233,8 +233,12 @@ if os.path.exists("/usr/bin/distrobox"):
     expect("export-app needs a desktop file", r.get("type") == "unavailable"
            and r.get("reason", "").startswith("Choose a supported Distrobox operation"), r)
     r = ask("container-delete", "conf-dbx", "INTEGRATED_CONTAINER", box)
-    expect("a box is deleted through Distrobox", r.get("type") == DELETE + "Deleted"
-           and r.get("notes", [None, None])[1] == "Distrobox also removed the apps and programs rvd-dbx had added to your menu.", r)
+    ok = r.get("type") == DELETE + "Deleted" and r.get("notes", [None, None])[1] == \
+        "Distrobox also removed the apps and programs rvd-dbx had added to your menu."
+    expect("a box is deleted through Distrobox", ok, r)
+    if not ok:
+        tried = subprocess.run(["distrobox", "rm", "--yes", "rvd-dbx"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        print("distrobox rm by hand:", tried.returncode, tried.stdout[-800:], tried.stderr[-800:])
     ask("reload-inventory")
 else:
     print("skip Distrobox checks: not installed")

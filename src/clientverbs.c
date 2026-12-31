@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <json-c/json.h>
+#include <openssl/evp.h>
 #include <limits.h>
 #include <pwd.h>
 #include <sys/stat.h>
@@ -2473,6 +2474,696 @@ static int distrobox_create(const arguments *a, output *out)
     return out->used;
 }
 
+/* ----- Compose projects (Kotlin parseComposeProjects, composeEnrollmentPlan) ----- */
+
+#define MAX_COMPOSE 256
+
+typedef struct {
+    char id[65];
+    char project[65];
+    char service[65];
+    char deps[16][65];
+    size_t dep_count;
+} compose_container;
+
+typedef struct {
+    char name[65];
+    char ids[32][65];
+    size_t id_count;
+    char deps[32][65];
+    size_t dep_count;
+} compose_service;
+
+typedef struct {
+    char name[65];
+    compose_service services[32];
+    size_t service_count;
+    char order[32][65];
+    size_t order_count;
+    int looped;
+    char problems[8][200];
+    size_t problem_count;
+} compose_project;
+
+static int compose_name(const char *text)
+{
+    return valid_box_name(text);
+}
+
+static int compare_text(const void *a, const void *b)
+{
+    return strcmp((const char *)a, (const char *)b);
+}
+
+static void add_unique(char list[][65], size_t *count, size_t max, const char *text)
+{
+    for (size_t i = 0; i < *count; i++) {
+        if (strcmp(list[i], text) == 0) {
+            return;
+        }
+    }
+    if (*count < max) {
+        snprintf(list[(*count)++], 65, "%s", text);
+    }
+}
+
+static const char *label_of(json_object *labels, const char *key)
+{
+    json_object *v;
+    return json_object_object_get_ex(labels, key, &v) && json_object_is_type(v, json_type_string) ? json_object_get_string(v) : NULL;
+}
+
+/* Lists the Compose projects through the user's Podman. Returns the count, or -1 with the Unavailable reason. */
+static int compose_projects_list(compose_project *projects, size_t max, char *reason, size_t size)
+{
+    char *argv[] = {"/usr/bin/podman", "--remote=false", "container", "ps", "--all", "--no-trunc", "--format", "json", NULL};
+    size_t capacity = 2 * 1024 * 1024;
+    char *text = malloc(capacity + 1);
+    if (text == NULL) {
+        snprintf(reason, size, "Could not run Podman");
+        return -1;
+    }
+    size_t used = 0;
+    int code = -1;
+    int run = rvd_run(argv, 15000, text, capacity, &used, &code);
+    if (run != RVD_RUN_OK) {
+        free(text);
+        snprintf(reason, size, "%s", run_failure(run, "/usr/bin/podman"));
+        return -1;
+    }
+    if (code != 0) {
+        free(text);
+        snprintf(reason, size, "Podman could not list containers. Check that it is installed and the user session works.");
+        return -1;
+    }
+    text[used] = '\0';
+    json_object *root = json_tokener_parse(text);
+    free(text);
+    if (root == NULL || !json_object_is_type(root, json_type_array)) {
+        json_object_put(root);
+        snprintf(reason, size, "Podman returned a container list that could not be read");
+        return -1;
+    }
+    compose_container *seen = calloc(MAX_COMPOSE, sizeof *seen);
+    size_t seen_count = 0;
+    for (size_t i = 0; seen != NULL && i < json_object_array_length(root) && seen_count < MAX_COMPOSE; i++) {
+        json_object *c = json_object_array_get_idx(root, i), *id = NULL, *labels = NULL;
+        if (!json_object_is_type(c, json_type_object) || !json_object_object_get_ex(c, "Id", &id) ||
+            !json_object_object_get_ex(c, "Labels", &labels) || !json_object_is_type(labels, json_type_object) ||
+            json_object_is_type(id, json_type_object) || json_object_is_type(id, json_type_array) ||
+            json_object_is_type(id, json_type_null)) {
+            continue;
+        }
+        const char *project = label_of(labels, "com.docker.compose.project");
+        if (project == NULL) {
+            project = label_of(labels, "io.podman.compose.project");
+        }
+        const char *service = label_of(labels, "com.docker.compose.service");
+        const char *container = json_object_get_string(id);
+        if (project == NULL || service == NULL || !valid_hex(container, 64) || !compose_name(project) || !compose_name(service)) {
+            continue;
+        }
+        compose_container *s = &seen[seen_count++];
+        snprintf(s->id, sizeof s->id, "%s", container);
+        snprintf(s->project, sizeof s->project, "%s", project);
+        snprintf(s->service, sizeof s->service, "%s", service);
+        /* "db:service_started:true,cache:service_healthy:false" lists what this one waits for */
+        const char *deps = label_of(labels, "com.docker.compose.depends_on");
+        for (const char *d = deps; d != NULL && *d;) {
+            size_t n = strcspn(d, ",");
+            char item[300];
+            snprintf(item, sizeof item, "%.*s", (int)(n < 299 ? n : 299), d);
+            item[strcspn(item, ":")] = '\0';
+            char *start = item;
+            while (*start == ' ' || *start == '\t') {
+                start++;
+            }
+            size_t len = strlen(start);
+            while (len > 0 && (start[len - 1] == ' ' || start[len - 1] == '\t')) {
+                start[--len] = '\0';
+            }
+            if (len > 0 && len < 65 && s->dep_count < 16) {
+                snprintf(s->deps[s->dep_count++], 65, "%s", start);
+            }
+            d += n + (d[n] == ',');
+        }
+    }
+    json_object_put(root);
+    size_t count = 0;
+    for (size_t i = 0; seen != NULL && i < seen_count; i++) {
+        compose_project *p = NULL;
+        for (size_t k = 0; k < count; k++) {
+            if (strcmp(projects[k].name, seen[i].project) == 0) {
+                p = &projects[k];
+            }
+        }
+        if (p == NULL) {
+            if (count >= max) {
+                continue;
+            }
+            p = &projects[count++];
+            memset(p, 0, sizeof *p);
+            snprintf(p->name, sizeof p->name, "%s", seen[i].project);
+        }
+        compose_service *svc = NULL;
+        for (size_t k = 0; k < p->service_count; k++) {
+            if (strcmp(p->services[k].name, seen[i].service) == 0) {
+                svc = &p->services[k];
+            }
+        }
+        if (svc == NULL) {
+            if (p->service_count >= 32) {
+                continue;
+            }
+            svc = &p->services[p->service_count++];
+            snprintf(svc->name, sizeof svc->name, "%s", seen[i].service);
+        }
+        if (svc->id_count < 32) {
+            snprintf(svc->ids[svc->id_count++], 65, "%s", seen[i].id);
+        }
+        for (size_t d = 0; d < seen[i].dep_count; d++) {
+            add_unique(svc->deps, &svc->dep_count, 32, seen[i].deps[d]);
+        }
+    }
+    free(seen);
+    qsort(projects, count, sizeof *projects, compare_text);
+    for (size_t i = 0; i < count; i++) {
+        compose_project *p = &projects[i];
+        qsort(p->services, p->service_count, sizeof p->services[0], compare_text);
+        for (size_t k = 0; k < p->service_count; k++) {
+            qsort(p->services[k].ids, p->services[k].id_count, 65, compare_text);
+            qsort(p->services[k].deps, p->services[k].dep_count, 65, compare_text);
+        }
+        /* problems: dependencies with no container */
+        for (size_t k = 0; k < p->service_count; k++) {
+            for (size_t d = 0; d < p->services[k].dep_count; d++) {
+                int known = 0;
+                for (size_t m = 0; m < p->service_count; m++) {
+                    known |= strcmp(p->services[m].name, p->services[k].deps[d]) == 0;
+                }
+                if (!known && p->problem_count < 8) {
+                    snprintf(p->problems[p->problem_count++], 200, "%s depends on %s, which has no container in this project",
+                             p->services[k].name, p->services[k].deps[d]);
+                }
+            }
+        }
+        /* start order: dependencies first, ties by name (Kotlin startOrder) */
+        int placed[32] = {0};
+        for (size_t step = 0; step < p->service_count; step++) {
+            int chosen = -1;
+            for (size_t k = 0; k < p->service_count && chosen < 0; k++) {
+                if (placed[k]) {
+                    continue;
+                }
+                int ready = 1;
+                for (size_t d = 0; d < p->services[k].dep_count && ready; d++) {
+                    for (size_t m = 0; m < p->service_count; m++) {
+                        if (!placed[m] && strcmp(p->services[m].name, p->services[k].deps[d]) == 0) {
+                            ready = 0;
+                        }
+                    }
+                }
+                if (ready) {
+                    chosen = (int)k;
+                }
+            }
+            if (chosen < 0) {
+                p->looped = 1;
+                p->order_count = 0;
+                break;
+            }
+            placed[chosen] = 1;
+            snprintf(p->order[p->order_count++], 65, "%s", p->services[chosen].name);
+        }
+        if (p->looped && p->problem_count < 8) {
+            snprintf(p->problems[p->problem_count++], 200, "The service dependencies form a loop, so no start order exists");
+        }
+    }
+    return (int)count;
+}
+
+static void put_names(output *out, char list[][65], size_t count)
+{
+    put(out, "[");
+    for (size_t i = 0; i < count; i++) {
+        put(out, "%s\"%s\"", i ? "," : "", list[i]);
+    }
+    put(out, "]");
+}
+
+static void put_problems(output *out, char list[][200], size_t count)
+{
+    put(out, "[");
+    for (size_t i = 0; i < count; i++) {
+        put(out, "%s", i ? "," : "");
+        put_string(out, list[i]);
+    }
+    put(out, "]");
+}
+
+static int compose_projects(const arguments *a, output *out)
+{
+    if (a->argc != 1) {
+        return failed(out, "Usage: rainbow-virtd compose-projects");
+    }
+    compose_project *projects = calloc(64, sizeof *projects);
+    char reason[400];
+    int count = projects ? compose_projects_list(projects, 64, reason, sizeof reason) : -1;
+    if (count < 0) {
+        free(projects);
+        put(out, "{\"type\":\"unavailable\",\"reason\":");
+        put_string(out, projects ? reason : "Could not run Podman");
+        put(out, "}");
+        return out->used;
+    }
+    put(out, "{\"type\":\"projects\",\"projects\":[");
+    for (int i = 0; i < count; i++) {
+        compose_project *p = &projects[i];
+        put(out, "%s{\"name\":\"%s\",\"services\":[", i ? "," : "", p->name);
+        for (size_t k = 0; k < p->service_count; k++) {
+            put(out, "%s{\"service\":\"%s\",\"containerIds\":", k ? "," : "", p->services[k].name);
+            put_names(out, p->services[k].ids, p->services[k].id_count);
+            put(out, ",\"dependsOn\":");
+            put_names(out, p->services[k].deps, p->services[k].dep_count);
+            put(out, "}");
+        }
+        put(out, "],\"startOrder\":");
+        put_names(out, p->order, p->order_count);
+        put(out, ",\"problems\":");
+        put_problems(out, p->problems, p->problem_count);
+        put(out, "}");
+    }
+    put(out, "]}");
+    free(projects);
+    return out->used;
+}
+
+/* Kotlin slug: lowercase letters and digits, other runs as one dash, starting with a letter. */
+static void slug(const char *text, char *out, size_t size)
+{
+    char cleaned[300];
+    size_t used = 0;
+    for (const char *c = text; *c && used + 1 < sizeof cleaned; c++) {
+        char ch = (*c >= 'A' && *c <= 'Z') ? (char)(*c - 'A' + 'a') : *c;
+        int keep = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+        if (!keep) {
+            if (used > 0 && cleaned[used - 1] == '-') {
+                continue;
+            }
+            ch = '-';
+        }
+        cleaned[used++] = ch;
+    }
+    cleaned[used] = '\0';
+    char *start = cleaned;
+    while (*start == '-') {
+        start++;
+    }
+    size_t n = strlen(start);
+    while (n > 0 && start[n - 1] == '-') {
+        start[--n] = '\0';
+    }
+    if (n == 0) {
+        snprintf(out, size, "x");
+    } else if (start[0] >= 'a' && start[0] <= 'z') {
+        snprintf(out, size, "%s", start);
+    } else {
+        snprintf(out, size, "c-%s", start);
+    }
+}
+
+/* The first `limit` characters of `text` with trailing dashes removed. */
+static void take_trim(const char *text, size_t limit, char *out, size_t size)
+{
+    size_t n = strlen(text);
+    if (n > limit) {
+        n = limit;
+    }
+    while (n > 0 && text[n - 1] == '-') {
+        n--;
+    }
+    snprintf(out, size, "%.*s", (int)n, text);
+}
+
+static int compose_enroll(const arguments *a, output *out)
+{
+    if (!(a->argc == 2 || (a->argc == 3 && strcmp(a->argv[2], "--dry-run") == 0))) {
+        return failed(out, "Usage: rainbow-virtd compose-enroll PROJECT [--dry-run]");
+    }
+    const char *refusal = editing_user();
+    if (refusal != NULL) {
+        return failed(out, "%s", refusal);
+    }
+    compose_project *projects = calloc(64, sizeof *projects);
+    rvd_inventory *inventory = calloc(1, sizeof *inventory);
+    rvd_compartment *plan = calloc(256, sizeof *plan);
+    char reason[1400];
+    int length;
+    if (projects == NULL || inventory == NULL || plan == NULL) {
+        length = failed(out, "Podman could not list the Compose containers");
+        goto done;
+    }
+    int count = compose_projects_list(projects, 64, reason, sizeof reason);
+    if (count < 0) {
+        length = failed(out, "Podman could not list the Compose containers");
+        goto done;
+    }
+    compose_project *project = NULL;
+    for (int i = 0; i < count; i++) {
+        if (strcmp(projects[i].name, a->argv[1]) == 0) {
+            project = &projects[i];
+        }
+    }
+    if (project == NULL) {
+        length = failed(out, "No Compose project named %s has containers", a->argv[1]);
+        goto done;
+    }
+    if (rvd_inventory_read_present(getuid(), inventory, reason, sizeof reason) != 0) {
+        length = failed(out, "%s", reason);
+        goto done;
+    }
+    char group_slug[300], group[65];
+    slug(project->name, group_slug, sizeof group_slug);
+    take_trim(group_slug, 64, group, sizeof group);
+    char already[256][65];
+    size_t already_count = 0, plan_count = 0;
+    int nothing = project->order_count == 0 && project->service_count > 0;
+    if (nothing && project->problem_count < 8) {
+        snprintf(project->problems[project->problem_count++], 200, "Nothing was planned because no start order exists");
+    }
+    char taken[RVD_INVENTORY_MAX + 256][65];
+    size_t taken_count = 0;
+    for (size_t i = 0; i < inventory->count; i++) {
+        snprintf(taken[taken_count++], 65, "%s", inventory->entries[i].id);
+    }
+    for (size_t o = 0; !nothing && o < project->order_count; o++) {
+        compose_service *svc = NULL;
+        for (size_t k = 0; k < project->service_count; k++) {
+            if (strcmp(project->services[k].name, project->order[o]) == 0) {
+                svc = &project->services[k];
+            }
+        }
+        if (svc == NULL) {
+            continue;
+        }
+        int many = svc->id_count > 1;
+        for (size_t index = 0; index < svc->id_count; index++) {
+            const rvd_compartment *enrolled = NULL;
+            for (size_t i = 0; i < inventory->count; i++) {
+                if (podman_family(inventory->entries[i].kind) && strcmp(inventory->entries[i].instance, svc->ids[index]) == 0) {
+                    enrolled = &inventory->entries[i];
+                }
+            }
+            if (enrolled != NULL) {
+                if (already_count < 256) {
+                    snprintf(already[already_count++], 65, "%s", enrolled->id);
+                }
+                continue;
+            }
+            char raw[300], base[300], id[100];
+            if (many) {
+                snprintf(raw, sizeof raw, "%s-%s-%zu", project->name, svc->name, index + 1);
+            } else {
+                snprintf(raw, sizeof raw, "%s-%s", project->name, svc->name);
+            }
+            slug(raw, base, sizeof base);
+            take_trim(base, 64, id, sizeof id);
+            for (int attempt = 2;; attempt++) {
+                int used = 0;
+                for (size_t t = 0; t < taken_count; t++) {
+                    used |= strcmp(taken[t], id) == 0;
+                }
+                if (!used) {
+                    break;
+                }
+                char suffix[16], head[65];
+                snprintf(suffix, sizeof suffix, "-%d", attempt);
+                take_trim(base, 64 - strlen(suffix), head, sizeof head);
+                snprintf(id, sizeof id, "%s%s", head, suffix);
+            }
+            if (taken_count < sizeof taken / sizeof taken[0]) {
+                snprintf(taken[taken_count++], 65, "%.64s", id);
+            }
+            if (plan_count < 256) {
+                rvd_compartment *c = &plan[plan_count++];
+                snprintf(c->id, sizeof c->id, "%.64s", id);
+                snprintf(c->name, sizeof c->name, "%s/%s", project->name, svc->name);
+                c->kind = RVD_KIND_ROOTLESS_PODMAN;
+                snprintf(c->instance, sizeof c->instance, "%s", svc->ids[index]);
+                snprintf(c->group, sizeof c->group, "%s", group);
+            }
+        }
+    }
+    if (a->argc == 2) {
+        for (size_t i = 0; i < plan_count; i++) {
+            char why[700];
+            if (verify_workload(plan[i].kind, plan[i].instance, why, sizeof why) != NULL) {
+                length = failed(out, "Could not verify %s; nothing further was enrolled", plan[i].id);
+                goto done;
+            }
+            edit_request r;
+            memset(&r, 0, sizeof r);
+            r.compartment = plan[i];
+            if (rvd_inventory_update(getuid(), 1, enroll_edit, &r, reason, sizeof reason) != 0) {
+                length = failed(out, "%s", reason);
+                goto done;
+            }
+        }
+    }
+    put(out, "{\"group\":\"%s\",\"enroll\":[", group);
+    for (size_t i = 0; i < plan_count; i++) {
+        put(out, "%s{\"id\":\"%s\",\"name\":", i ? "," : "", plan[i].id);
+        put_string(out, plan[i].name);
+        put(out, ",\"runtime\":{\"backend\":\"ROOTLESS_PODMAN\",\"instanceId\":\"%s\"},\"requiredGuarantees\":[],\"group\":\"%s\"}",
+            plan[i].instance, group);
+    }
+    put(out, "],\"alreadyEnrolled\":");
+    put_names(out, already, already_count);
+    put(out, ",\"problems\":");
+    put_problems(out, project->problems, project->problem_count);
+    put(out, "}");
+    length = out->used;
+done:
+    free(projects);
+    free(inventory);
+    free(plan);
+    return length;
+}
+
+/* ----- Docker compatibility (Kotlin DockerCompat.kt, DockerSetup.kt) ----- */
+
+static int docker_compat(const arguments *a, output *out)
+{
+    if (a->argc != 1) {
+        return failed(out, "Usage: rainbow-virtd docker-compat");
+    }
+    const char *env = getenv("XDG_RUNTIME_DIR");
+    char runtime[4097] = "";
+    if (env != NULL && env[0] == '/') {
+        snprintf(runtime, sizeof runtime, "%s", env);
+        size_t n = strlen(runtime);
+        while (n > 0 && runtime[n - 1] == '/') {
+            runtime[--n] = '\0';
+        }
+    }
+    struct {
+        char path[4200];
+        const char *provider;
+        int root_equivalent;
+        const char *what;
+    } candidates[4];
+    size_t count = 0;
+    if (env != NULL && env[0] == '/') {
+        snprintf(candidates[count].path, sizeof candidates[0].path, "%s/podman/podman.sock", runtime);
+        candidates[count].provider = "ROOTLESS_PODMAN";
+        candidates[count].root_equivalent = 0;
+        candidates[count++].what = "the user's rootless Podman API service";
+        snprintf(candidates[count].path, sizeof candidates[0].path, "%s/docker.sock", runtime);
+        candidates[count].provider = "ROOTLESS_DOCKER";
+        candidates[count].root_equivalent = 0;
+        candidates[count++].what = "a rootless Docker daemon, a separate engine from Podman";
+    }
+    snprintf(candidates[count].path, sizeof candidates[0].path, "/run/podman/podman.sock");
+    candidates[count].provider = "ROOTFUL_PODMAN";
+    candidates[count].root_equivalent = 1;
+    candidates[count++].what = "root's Podman API; the socket is root-equivalent";
+    snprintf(candidates[count].path, sizeof candidates[0].path, "/var/run/docker.sock");
+    candidates[count].provider = "ROOTFUL_DOCKER";
+    candidates[count].root_equivalent = 1;
+    candidates[count++].what = "a root Docker daemon; the socket is root-equivalent";
+    const char *preferred = NULL;
+    int root_present = 0;
+    put(out, "{\"sockets\":[");
+    for (size_t i = 0; i < count; i++) {
+        int present = access(candidates[i].path, F_OK) == 0;
+        put(out, "%s{\"path\":", i ? "," : "");
+        put_string(out, candidates[i].path);
+        put(out, ",\"provider\":\"%s\",\"present\":%s,\"detail\":\"%s %s\"}", candidates[i].provider, present ? "true" : "false",
+            present ? "Found" : "No socket; would be", candidates[i].what);
+        if (present && preferred == NULL && strcmp(candidates[i].provider, "ROOTLESS_PODMAN") == 0) {
+            preferred = candidates[i].path;
+        }
+        root_present |= present && candidates[i].root_equivalent;
+    }
+    int cli = access("/usr/bin/docker", F_OK) == 0 || access("/usr/local/bin/docker", F_OK) == 0;
+    int compose = access("/usr/bin/docker-compose", F_OK) == 0 ||
+                  access("/usr/libexec/docker/cli-plugins/docker-compose", F_OK) == 0 ||
+                  access("/usr/bin/podman-compose", F_OK) == 0;
+    put(out, "],\"dockerCliPresent\":%s,\"composePresent\":%s,\"preferredSocket\":", cli ? "true" : "false",
+        compose ? "true" : "false");
+    put_nullable(out, preferred);
+    put(out, ",\"steps\":[");
+    int first = 1;
+    if (preferred == NULL) {
+        put_list_item(out, &first, "Enable the user's Podman API socket: systemctl --user enable --now podman.socket");
+    }
+    if (!cli) {
+        put_list_item(out, &first, "Install a Docker CLI or compose client; none was found");
+    }
+    put_list_item(out, &first, "Create a Docker context pointing at the rootless Podman socket; never point one at a root-equivalent socket");
+    if (root_present) {
+        put_list_item(out, &first,
+                      "A root-equivalent socket exists on this host; the daemon does not use it and reports it as a different trust level");
+    }
+    put(out, "]}");
+    return out->used;
+}
+
+#define CONTEXT_REPLY "dev.droidtop.shared.containers.agent.ContextInstallReply."
+
+static int context_refused(output *out, const char *reason)
+{
+    out->used = 0;
+    put(out, "{\"type\":\"" CONTEXT_REPLY "Refused\",\"reason\":");
+    put_string(out, reason);
+    put(out, "}");
+    return out->used;
+}
+
+static int docker_context(const arguments *a, output *out)
+{
+    if (!((a->argc == 2 || a->argc == 3) && strcmp(a->argv[1], "install") == 0)) {
+        return failed(out, "Usage: rainbow-virtd docker-context install [NAME]");
+    }
+    const char *refusal = editing_user();
+    if (refusal != NULL) {
+        return failed(out, "%s", refusal);
+    }
+    const char *name = a->argc == 3 ? a->argv[2] : "mytop-podman";
+    session_facts f;
+    session(&f);
+    char socket_path[4200];
+    size_t n = strlen(f.runtime);
+    while (n > 0 && f.runtime[n - 1] == '/') {
+        n--;
+    }
+    snprintf(socket_path, sizeof socket_path, "%.*s/podman/podman.sock", (int)n, f.runtime);
+    size_t name_length = strlen(name);
+    if (name_length < 1 || name_length > 64 || name[0] < 'a' || name[0] > 'z' ||
+        strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789_-") != name_length) {
+        return context_refused(out, "Use a lowercase context name");
+    }
+    if (socket_path[0] != '/' || !control_free(socket_path)) {
+        return context_refused(out, "Use an absolute socket path");
+    }
+    unsigned char digest[32];
+    unsigned int digest_length = 0;
+    char hex[65];
+    EVP_Digest(name, name_length, digest, &digest_length, EVP_sha256(), NULL);
+    for (int i = 0; i < 32; i++) {
+        snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    }
+    char content_buf[9000];
+    output content = {content_buf, sizeof content_buf, 0};
+    put(&content, "{\"Name\":\"%s\",\"Metadata\":{\"Description\":\"Mytop: rootless Podman (not a Docker daemon)\"},"
+                  "\"Endpoints\":{\"docker\":{\"Host\":",
+        name);
+    char host[4300];
+    snprintf(host, sizeof host, "unix://%s", socket_path);
+    put_string(&content, host);
+    put(&content, ",\"SkipTLSVerify\":false}}}");
+    char target[4400];
+    snprintf(target, sizeof target, "%.4000s/.docker/contexts/meta/%s/meta.json", f.home, hex);
+    char message[4600];
+    FILE *existing = fopen(target, "re");
+    if (existing != NULL) {
+        char old[9001];
+        size_t got = fread(old, 1, sizeof old - 1, existing);
+        fclose(existing);
+        old[got] = '\0';
+        if (content.used >= 0 && got == (size_t)content.used && memcmp(old, content_buf, got) == 0) {
+            put(out, "{\"type\":\"" CONTEXT_REPLY "AlreadyInstalled\",\"path\":");
+            put_string(out, target);
+            put(out, ",\"name\":\"%s\",\"useCommand\":\"docker context use %s\"}", name, name);
+            return out->used;
+        }
+        snprintf(message, sizeof message, "%s already exists with different content; it was not changed", target);
+        return context_refused(out, message);
+    }
+    if (content.used < 0 || create_new_file(target, content_buf) != 0) {
+        if (errno == EEXIST) {
+            snprintf(message, sizeof message, "%s appeared while writing; it was not changed", target);
+        } else {
+            snprintf(message, sizeof message, "Could not write %s: %s", target, strerror(errno));
+        }
+        return context_refused(out, message);
+    }
+    put(out, "{\"type\":\"" CONTEXT_REPLY "Installed\",\"path\":");
+    put_string(out, target);
+    put(out, ",\"name\":\"%s\",\"useCommand\":\"docker context use %s\"}", name, name);
+    return out->used;
+}
+
+/* systemctl --user VERB podman.socket, read as Kotlin PodmanSocketSupervisor.query did: true, false or null. */
+static const char *socket_query(const char *verb)
+{
+    char *argv[] = {"/usr/bin/systemctl", "--user", (char *)verb, "podman.socket", NULL};
+    char text[4097];
+    size_t used = 0;
+    int code = -1;
+    if (rvd_run(argv, 20000, text, 4096, &used, &code) != RVD_RUN_OK) {
+        return "null";
+    }
+    text[used] = '\0';
+    char word[64];
+    last_line(text, word, sizeof word);
+    if (strcmp(word, "enabled") == 0 || strcmp(word, "active") == 0 || strcmp(word, "static") == 0 || strcmp(word, "alias") == 0) {
+        return "true";
+    }
+    if (strcmp(word, "disabled") == 0 || strcmp(word, "inactive") == 0 || strcmp(word, "failed") == 0 || strcmp(word, "masked") == 0) {
+        return "false";
+    }
+    return "null";
+}
+
+static int podman_socket(const arguments *a, output *out)
+{
+    if (!(a->argc == 2 && (strcmp(a->argv[1], "status") == 0 || strcmp(a->argv[1], "enable") == 0))) {
+        return failed(out, "Usage: rainbow-virtd podman-socket status|enable");
+    }
+    if (strcmp(a->argv[1], "enable") == 0) {
+        if (getuid() == 0) {
+            return failed(out, "Enable the Podman socket as the non-root session user");
+        }
+        char *argv[] = {"/usr/bin/systemctl", "--user", "enable", "--now", "podman.socket", NULL};
+        char text[4097];
+        size_t used = 0;
+        int code = -1;
+        int run = rvd_run(argv, 20000, text, 4096, &used, &code);
+        if (run != RVD_RUN_OK) {
+            return failed(out, "%s", run_failure(run, "/usr/bin/systemctl"));
+        }
+        if (code != 0) {
+            return failed(out, "systemctl could not enable podman.socket. Check that the user session manager is running.");
+        }
+        if (strcmp(socket_query("is-active"), "true") != 0) {
+            return failed(out, "podman.socket was enabled but is not active");
+        }
+    }
+    put(out, "{\"enabled\":%s,\"active\":%s}", socket_query("is-enabled"), socket_query("is-active"));
+    return out->used;
+}
+
 /* ----- the table ----- */
 
 typedef int (*verb_handler)(const arguments *, output *);
@@ -2492,6 +3183,11 @@ static const struct {
     {"integrated-quadlet", integrated_quadlet},
     {"integrated-adopt", integrated_adopt},
     {"distrobox-create", distrobox_create},
+    {"compose-projects", compose_projects},
+    {"compose-enroll", compose_enroll},
+    {"docker-compat", docker_compat},
+    {"docker-context", docker_context},
+    {"podman-socket", podman_socket},
 };
 
 static verb_handler find_verb(const char *command)

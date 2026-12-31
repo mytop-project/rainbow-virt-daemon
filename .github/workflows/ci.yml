@@ -93,6 +93,7 @@ jobs:
           # The command-line verbs as daemon operations, on the same workloads and inventory file (tracker #1037, J4c).
           systemd-run --user --scope --quiet --slice=rvdconformance.slice --unit=rvd-client-verbs -- \
             "$python3" -I tests/client_verbs.py "$sock" out/vars.json "$RUNNER_TEMP/inventory/compartments.json" || status=$?
+          if [ "$status" != 0 ]; then echo "Daemon log (providers' own messages):"; tail -60 out/daemon.log; fi
           grep -c 'class=shell' out/daemon.log || {
             echo "The checker was never trusted. Trust list, the checker's scope and the daemon's capability:"
             cat trust.conf
