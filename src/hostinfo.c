@@ -379,18 +379,24 @@ static char *current_controllers(void)
     return result;
 }
 
+/* The Kotlin daemon listed /proc/self/ns. A daemon with file capabilities cannot list its own /proc directories, so each
+ * name is looked up instead, which needs only search permission. */
+static int namespace_present(const char *name)
+{
+    char path[64];
+    struct stat st;
+    snprintf(path, sizeof path, "/proc/self/ns/%s", name);
+    return lstat(path, &st) == 0;
+}
+
 int rvd_info_reply(int protocol, char *buf, size_t capacity)
 {
     output out = {buf, capacity, 0};
     char *boot = read_text("/proc/sys/kernel/random/boot_id", 256);
     char *filesystems = read_text("/proc/filesystems", 64 * 1024);
-    DIR *ns = opendir("/proc/self/ns");
-    if (boot == NULL || filesystems == NULL || ns == NULL) {
+    if (boot == NULL || filesystems == NULL) {
         free(boot);
         free(filesystems);
-        if (ns) {
-            closedir(ns);
-        }
         put(&out, "{\"type\":\"unavailable\",\"reason\":\"Required Linux procfs observations could not be read\"}");
         return out.used;
     }
@@ -398,19 +404,9 @@ int rvd_info_reply(int protocol, char *buf, size_t capacity)
     if (boot[0] == '\0') {
         free(boot);
         free(filesystems);
-        closedir(ns);
         put(&out, "{\"type\":\"unavailable\",\"reason\":\"The Linux boot ID is empty\"}");
         return out.used;
     }
-    char names[1024] = " ";
-    struct dirent *e;
-    while ((e = readdir(ns)) != NULL) {
-        if (strlen(names) + strlen(e->d_name) + 2 < sizeof names) {
-            strcat(names, e->d_name);
-            strcat(names, " ");
-        }
-    }
-    closedir(ns);
     static const char *const features[] = {"USER_NAMESPACES", "MOUNT_NAMESPACES", "PID_NAMESPACES", "NETWORK_NAMESPACES",
                                            "HOSTNAME_NAMESPACES", "CGROUPS", "OVERLAYFS"};
     static const char *const namespaces[] = {"user", "mnt", "pid", "net", "uts"};
@@ -419,7 +415,7 @@ int rvd_info_reply(int protocol, char *buf, size_t capacity)
     put_string(&out, boot);
     put(&out, ",\"states\":{");
     for (size_t i = 0; i < 7; i++) {
-        int kernel = i < 5 ? has_word(names, namespaces[i])
+        int kernel = i < 5 ? namespace_present(namespaces[i])
                            : i == 5 ? cgroups : filesystem_listed(filesystems, "overlay");
         put(&out, "%s\"%s\":{\"kernel\":%s}", i ? "," : "", features[i], kernel ? "true" : "false");
     }

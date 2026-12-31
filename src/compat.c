@@ -1282,6 +1282,7 @@ int rvd_compat_answers(const char *command)
         strcmp(command, "compartments") == 0 || strcmp(command, "reload-inventory") == 0 ||
         strcmp(command, "compartment-statuses") == 0 || word_is(command, "compartment-inspect") ||
         strcmp(command, "info") == 0 || strcmp(command, "host-capabilities") == 0 ||
+        strcmp(command, "libvirt-capabilities") == 0 || strcmp(command, "libvirt-capabilities-system") == 0 ||
         word_is(command, "resource-policy-preview") || starts_with(command, "compartment-capabilities ") ||
         starts_with(command, "compartment-vm-config ") || starts_with(command, "compartment-enter ") ||
         starts_with(command, "compartment-execution-current ")) {
@@ -1314,6 +1315,9 @@ int rvd_compat_reply(const char *command, int protocol, char *buf, size_t capaci
     }
     if (strcmp(command, "host-capabilities") == 0) {
         return rvd_host_capabilities_reply(buf, capacity);
+    }
+    if (strcmp(command, "libvirt-capabilities") == 0 || strcmp(command, "libvirt-capabilities-system") == 0) {
+        return rvd_libvirt_capabilities_reply(strcmp(command, "libvirt-capabilities-system") == 0, buf, capacity);
     }
     if (word_is(command, "resource-policy-preview")) {
         return policy_preview(command, &out);

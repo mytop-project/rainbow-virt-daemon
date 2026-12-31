@@ -30,7 +30,7 @@
 #define FRAMED_IDLE_MS 300000
 /* Connections served at once. The listener is not polled while all are in use, so later callers wait in the backlog. */
 #define MAX_CONNECTIONS 64
-#define LINE_REPLY_LIMIT (16 * 1024)
+#define LINE_REPLY_LIMIT (4 * 1024 * 1024)
 #define FRAME_HEADER 8
 /* A subscriber whose unsent output passes this gets no more events until it catches up (events wait in the journal;
  * if they leave it meanwhile the subscriber gets a reset). */
@@ -164,13 +164,21 @@ static void answer_line(server *s, connection *c, char *line)
         line_error(c, SUBSCRIBE_NEEDS_FRAMES);
         return;
     }
-    char reply[LINE_REPLY_LIMIT];
-    int length = rvd_reply(&request, c->klass, reply, sizeof reply);
-    if (length < 0) {
-        line_error(c, RVD_INVALID);
-        return;
+    /* Replies grow as needed: a host report or a libvirt capability list can be larger than most. */
+    for (size_t capacity = 64 * 1024; capacity <= LINE_REPLY_LIMIT; capacity *= 2) {
+        char *reply = malloc(capacity);
+        if (reply == NULL) {
+            break;
+        }
+        int length = rvd_reply(&request, c->klass, reply, capacity);
+        if (length >= 0) {
+            line_reply(c, reply, (size_t)length);
+            free(reply);
+            return;
+        }
+        free(reply);
     }
-    line_reply(c, reply, (size_t)length);
+    line_error(c, RVD_INVALID);
 }
 
 static int process_line(server *s, connection *c)

@@ -10,4 +10,7 @@
 int rvd_info_reply(int protocol, char *buf, size_t capacity);
 int rvd_host_capabilities_reply(char *buf, size_t capacity);
 
+/* `libvirt-capabilities` (the user's qemu:///session) or, with `system`, `libvirt-capabilities-system`. */
+int rvd_libvirt_capabilities_reply(int system, char *buf, size_t capacity);
+
 #endif
