@@ -1,4 +1,6 @@
 #include "rvd_caller.h"
+#include "rvd_events.h"
+#include "rvd_libvirt.h"
 #include "rvd_server.h"
 
 #include <stdio.h>
@@ -10,15 +12,18 @@
 static int usage(void)
 {
     fprintf(stderr, "Usage: rainbow-virt-daemon (--listen SOCKET_PATH | --socket-activated) [--idle-exit SECONDS] "
-                    "[--trust FILE]\n");
+                    "[--trust FILE] [--libvirt URI]... [--no-libvirt]\n");
     return 2;
 }
 
 int main(int argc, char **argv)
 {
-    rvd_serve_options options = {NULL, -1, 0, 0, NULL, 0};
+    rvd_serve_options options = {NULL, -1, 0, 0, NULL, 0, -1};
     const char *trust = DEFAULT_TRUST;
     int activated = 0;
+    const char *uris[RVD_LIBVIRT_MAX];
+    size_t uri_count = 0;
+    int no_libvirt = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--listen") == 0 && i + 1 < argc) {
             options.path = argv[++i];
@@ -33,6 +38,15 @@ int main(int argc, char **argv)
             options.idle_exit_seconds = (int)seconds;
         } else if (strcmp(argv[i], "--trust") == 0 && i + 1 < argc) {
             trust = argv[++i];
+        } else if (strcmp(argv[i], "--libvirt") == 0 && i + 1 < argc && uri_count < RVD_LIBVIRT_MAX) {
+            uris[uri_count] = argv[++i];
+            if (!rvd_libvirt_uri_allowed(uris[uri_count])) {
+                fprintf(stderr, "rainbow-virt-daemon: %s is not a libvirt connection this daemon opens\n", uris[uri_count]);
+                return 2;
+            }
+            uri_count++;
+        } else if (strcmp(argv[i], "--no-libvirt") == 0) {
+            no_libvirt = 1;
         } else {
             return usage();
         }
@@ -55,7 +69,22 @@ int main(int argc, char **argv)
     }
     options.rules = list.rules;
     options.rule_count = list.count;
-    if (rvd_serve_with(&options) != 0) {
+    if (no_libvirt && uri_count > 0) {
+        return usage();
+    }
+    options.event_fd = rvd_events_init();
+    if (!no_libvirt) {
+        if (uri_count == 0) {
+            uris[uri_count++] = "qemu:///session"; /* the person's own VMs; the system connection is opt-in */
+        }
+        if (rvd_libvirt_start(uris, uri_count) != 0) {
+            fprintf(stderr, "rainbow-virt-daemon: cannot start the libvirt event loop\n");
+            return 1;
+        }
+    }
+    int served = rvd_serve_with(&options);
+    rvd_libvirt_stop();
+    if (served != 0) {
         fprintf(stderr, "rainbow-virt-daemon: cannot listen%s%s\n", options.path ? " on " : "",
                 options.path ? options.path : "");
         return 1;

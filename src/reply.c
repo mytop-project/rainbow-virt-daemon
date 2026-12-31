@@ -1,5 +1,6 @@
 #include "rvd_reply.h"
 #include "rvd_policy.h"
+#include "rvd_libvirt.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -59,13 +60,33 @@ static void providers(output *out, rvd_class klass)
     append(out, "]}");
 }
 
+static void connections(output *out, rvd_class klass)
+{
+    (void)klass;
+    char text[8192];
+    if (rvd_libvirt_describe(text, sizeof text) < 0) {
+        out->used = -1;
+        return;
+    }
+    append(out, "%s", text);
+}
+
+/* Line requests cannot carry pushed events; the framed server answers `subscribe` itself before it gets here. */
+static void subscribe_line(output *out, rvd_class klass)
+{
+    (void)klass;
+    append(out, "{\"error\":\"Subscriptions need the framed protocol (protocol 3).\"}");
+}
+
 static const struct {
     const char *name;
     void (*render)(output *, rvd_class);
 } operations[] = {
     {"daemon-capabilities", kinds},
     {"hello", hello},
+    {"libvirt-connections", connections},
     {"provider-capabilities", providers},
+    {"subscribe", subscribe_line},
 };
 
 static void hello(output *out, rvd_class klass)

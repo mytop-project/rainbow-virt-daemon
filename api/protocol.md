@@ -136,3 +136,37 @@ may return an error. In that case assume no additional capabilities.
   means status query support and `actions` lists callable action names. Both
   are disabled today. Treat unknown values as unavailable. The legacy kind
   list remains a vocabulary and does not indicate runtime support.
+
+## libvirt connections and events (native runtime, job J2 of tracker #1037)
+
+The daemon holds one libvirt connection per URI open through libvirt's C API, with keep-alive (5 s, 3 misses) and
+reconnect with back-off (1 s doubling to 60 s). `--libvirt URI` names them (repeatable, at most 4; `qemu:///session` when
+none is given; `qemu:///system` and libvirt's in-process `test:///default` are the other URIs allowed; remote URIs come
+with job J14). `--no-libvirt` opens none.
+
+### `libvirt-connections`
+
+Read only, any caller. Reply: `{"connections": [{"uri", "state", "libraryVersion", "hypervisorVersion", "reason"}]}`.
+`state` is `connecting`, `connected` or `disconnected`; versions are libvirt's numbers (major * 1000000 + minor * 1000 +
+release) and 0 when not connected; `reason` says in plain words why a connection is not up, and is empty when it is.
+
+### `subscribe [SINCE]` (framed mode only)
+
+Read only, any caller. Reply `{"subscribed": true, "cursor": N}` with N the newest event number. From then on every new
+event arrives as a frame with **request id 0** (so clients must not use id 0 for requests; a request with id 0 is
+`INVALID_REQUEST`). With `SINCE`, the events after that number are sent first. A subscriber that falls more than 1024
+events behind, or names a `SINCE` that has left the journal, gets `{"event": "reset", "seq": N}` and must re-read the
+state it shows. A subscribed connection has no idle limit. On a line request `subscribe` answers
+`{"error": "Subscriptions need the framed protocol (protocol 3)."}`.
+
+Events (one JSON object per frame):
+
+- `{"event": "connection", "seq", "connection", "state": "connected"|"disconnected", "reason"}`
+- `{"event": "domain-lifecycle", "seq", "connection", "uuid", "name", "state", "detail"}`, `state` one of `defined`,
+  `undefined`, `started`, `suspended`, `resumed`, `stopped`, `shutdown`, `pmsuspended`, `crashed`, `other`; `detail` is
+  libvirt's numeric detail for that state.
+- `{"event": "domain-reboot", "seq", "connection", "uuid", "name", "state": "", "detail": 0}`
+- `{"event": "device-added" | "device-removed", ..., "device": "<alias>"}`: trusted (shell) callers only.
+
+Which environments a caller sees will narrow to the enrolled ones when the inventory moves to this daemon (job J4b);
+until then every domain on the open connections is reported.

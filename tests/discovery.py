@@ -22,7 +22,10 @@ def check(path):
     hello = exchange(path, "hello")
     assert hello["callerClass"] == "unknown"
     assert hello["protocol"] == 2 and hello["schemaVersion"] == 1
-    assert sorted(hello["operations"]) == ["daemon-capabilities", "hello", "provider-capabilities"]
+    assert sorted(hello["operations"]) == ["daemon-capabilities", "hello", "libvirt-connections", "provider-capabilities",
+                                           "subscribe"]
+    assert exchange(path, "libvirt-connections") == {"connections": []}
+    assert exchange(path, "subscribe") == {"error": "Subscriptions need the framed protocol (protocol 3)."}
     catalog = exchange(path, "provider-capabilities")
     assert catalog["schemaVersion"] == 1
     rows = catalog["providers"]
@@ -36,6 +39,8 @@ def check(path):
     for row in rows:
         assert row["availability"] == "unsupported" and row["status"] is False and row["actions"] == []
     for op in hello["operations"]:
+        if op == "subscribe":
+            continue
         expected = exchange(path, op)
         assert "error" not in expected
         for version in (1, 2):
@@ -56,7 +61,7 @@ def check(path):
 
 with tempfile.TemporaryDirectory() as directory:
     path = directory + "/agent.sock"
-    with subprocess.Popen([sys.argv[1], "--listen", path], stderr=subprocess.PIPE) as daemon:
+    with subprocess.Popen([sys.argv[1], "--listen", path, "--no-libvirt"], stderr=subprocess.PIPE) as daemon:
         try:
             for _ in range(100):
                 try:

@@ -6,13 +6,20 @@ set(CMAKE_C_EXTENSIONS OFF)
 enable_testing()
 add_compile_options(-Wall -Wextra -Wpedantic -Werror)
 
-add_library(rvd STATIC src/version.c src/request.c src/reply.c src/caller.c src/policy.c src/server.c)
+# libvirt's C API, any release from 8.0 on (compatible range, not a pinned version).
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIBVIRT REQUIRED IMPORTED_TARGET "libvirt >= 8.0")
+find_package(Threads REQUIRED)
+
+add_library(rvd STATIC src/version.c src/request.c src/reply.c src/caller.c src/policy.c src/server.c src/events.c
+            src/libvirt.c)
 target_include_directories(rvd PUBLIC include)
+target_link_libraries(rvd PUBLIC PkgConfig::LIBVIRT Threads::Threads)
 
 add_executable(rainbow-virt-daemon src/main.c)
 target_link_libraries(rainbow-virt-daemon rvd)
 
-foreach(name version request policy server)
+foreach(name version request policy server events libvirt)
     add_executable(test_${name} tests/test_${name}.c)
     target_link_libraries(test_${name} rvd)
     add_test(NAME ${name} COMMAND test_${name})

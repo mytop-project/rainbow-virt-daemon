@@ -19,7 +19,8 @@ rvd_decision rvd_decide(rvd_class klass, const char *command)
         return RVD_ALLOW;
     }
     if (klass == RVD_CLASS_UNKNOWN) {
-        if (strcmp(command, "hello") == 0 || strcmp(command, "provider-capabilities") == 0) {
+        if (strcmp(command, "hello") == 0 || strcmp(command, "provider-capabilities") == 0 ||
+            strcmp(command, "libvirt-connections") == 0 || first_word_is(command, "subscribe")) {
             return RVD_ALLOW;
         }
         for (size_t i = 0; i < sizeof READ_ONLY / sizeof READ_ONLY[0]; i++) {

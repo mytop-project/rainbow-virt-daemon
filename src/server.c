@@ -3,6 +3,7 @@
 #include "rvd_server.h"
 
 #include "rvd_caller.h"
+#include "rvd_events.h"
 #include "rvd_policy.h"
 #include "rvd_reply.h"
 #include "rvd_request.h"
@@ -29,6 +30,10 @@
 #define MAX_CONNECTIONS 64
 #define LINE_REPLY_LIMIT (16 * 1024)
 #define FRAME_HEADER 8
+/* A subscriber whose unsent output passes this gets no more events until it catches up (events wait in the journal;
+ * if they leave it meanwhile the subscriber gets a reset). */
+#define SUBSCRIBER_BACKLOG (1024 * 1024)
+#define SUBSCRIBE_NEEDS_FRAMES "Subscriptions need the framed protocol (protocol 3)."
 
 static const size_t LINE_LIMIT = RVD_MAX_REQUEST;
 static const size_t PREAMBLE_SIZE = RVD_FRAMED_PREAMBLE_SIZE;
@@ -50,6 +55,8 @@ typedef struct {
     size_t out_sent;
     int64_t deadline_ms;
     int close_after_write;
+    int subscribed;
+    uint64_t cursor; /* the last event number sent to this subscriber */
 } connection;
 
 typedef struct {
@@ -149,6 +156,10 @@ static void answer_line(server *s, connection *c, char *line)
         line_error(c, RVD_DENIED);
         return;
     }
+    if (strncmp(request.command, "subscribe", 9) == 0 && (request.command[9] == '\0' || request.command[9] == ' ')) {
+        line_error(c, SUBSCRIBE_NEEDS_FRAMES);
+        return;
+    }
     char reply[LINE_REPLY_LIMIT];
     int length = rvd_reply(&request, c->klass, reply, sizeof reply);
     if (length < 0) {
@@ -196,6 +207,68 @@ static int frame_error(connection *c, uint32_t id, const char *code, const char 
     return frame(c, id, body, (size_t)length);
 }
 
+/* Queues the events this subscriber has not seen, up to its backlog limit. Returns 0, or -1 when memory runs out. */
+static int push_events(connection *c)
+{
+    while (c->subscribed && c->out_used - c->out_sent < SUBSCRIBER_BACKLOG) {
+        rvd_event batch[32];
+        int reset = 0;
+        size_t got = rvd_events_since(c->cursor, batch, sizeof batch / sizeof batch[0], &reset);
+        if (reset) {
+            char body[96];
+            uint64_t latest = rvd_events_latest();
+            int length = snprintf(body, sizeof body, "{\"event\":\"reset\",\"seq\":%llu}", (unsigned long long)latest);
+            if (frame(c, 0, body, (size_t)length) != 0) {
+                return -1;
+            }
+            c->cursor = latest; /* the subscriber re-reads state; nothing older is sent */
+            continue;
+        }
+        if (got == 0) {
+            break;
+        }
+        for (size_t i = 0; i < got; i++) {
+            char body[2048];
+            int length = rvd_event_json(&batch[i], c->klass == RVD_CLASS_SHELL, body, sizeof body);
+            if (length > 0 && frame(c, 0, body, (size_t)length) != 0) {
+                return -1;
+            }
+            c->cursor = batch[i].seq;
+        }
+    }
+    return 0;
+}
+
+/* `subscribe [SINCE]`: the reply carries the newest event number; then every later event arrives as a frame with id 0.
+ * With SINCE, events after it are sent first (or a reset, when they have left the journal). */
+static int subscribe(server *s, connection *c, uint32_t id, const char *arguments)
+{
+    if (s->options->event_fd < 0) {
+        return frame_error(c, id, "UNSUPPORTED_OPERATION", RVD_UNSUPPORTED);
+    }
+    uint64_t latest = rvd_events_latest();
+    uint64_t cursor = latest;
+    while (*arguments == ' ') {
+        arguments++;
+    }
+    if (*arguments != '\0') {
+        char *end;
+        unsigned long long since = strtoull(arguments, &end, 10);
+        if (*end != '\0' || arguments[0] == '-' || since > latest) {
+            return frame_error(c, id, "INVALID_REQUEST", RVD_INVALID);
+        }
+        cursor = since;
+    }
+    char body[96];
+    int length = snprintf(body, sizeof body, "{\"subscribed\":true,\"cursor\":%llu}", (unsigned long long)latest);
+    if (frame(c, id, body, (size_t)length) != 0) {
+        return -1;
+    }
+    c->subscribed = 1;
+    c->cursor = cursor;
+    return push_events(c);
+}
+
 static int answer_frame(server *s, connection *c, uint32_t id, char *body, size_t length)
 {
     rvd_request request;
@@ -207,6 +280,12 @@ static int answer_frame(server *s, connection *c, uint32_t id, char *body, size_
     audit(decision, c, request.command);
     if (decision == RVD_DENY) {
         return frame_error(c, id, "PERMISSION_DENIED", RVD_DENIED);
+    }
+    if (id == 0) {
+        return frame_error(c, id, "INVALID_REQUEST", RVD_INVALID); /* id 0 is reserved for pushed events */
+    }
+    if (strncmp(request.command, "subscribe", 9) == 0 && (request.command[9] == '\0' || request.command[9] == ' ')) {
+        return subscribe(s, c, id, request.command + 9);
     }
     if (!rvd_operation_known(request.command)) {
         return frame_error(c, id, "UNSUPPORTED_OPERATION", RVD_UNSUPPORTED);
@@ -341,6 +420,10 @@ static int write_output(connection *c)
 static void set_deadline(connection *c)
 {
     int waiting_between_frames = c->mode == MODE_FRAMED && c->in_used == 0 && c->out_used == 0;
+    if (waiting_between_frames && c->subscribed) {
+        c->deadline_ms = INT64_MAX; /* a subscriber waits for events as long as it likes */
+        return;
+    }
     c->deadline_ms = now_ms() + (waiting_between_frames ? FRAMED_IDLE_MS : IO_TIMEOUT_MS);
 }
 
@@ -438,7 +521,7 @@ int rvd_serve_with(const rvd_serve_options *options)
     }
     s->options = options;
     int64_t idle_since = now_ms();
-    struct pollfd fds[MAX_CONNECTIONS + 1];
+    struct pollfd fds[MAX_CONNECTIONS + 2];
 
     for (;;) {
         int done = options->max_requests > 0 && s->served >= options->max_requests;
@@ -452,12 +535,19 @@ int rvd_serve_with(const rvd_serve_options *options)
         if (listening) {
             fds[n++] = (struct pollfd){.fd = listener, .events = POLLIN, .revents = 0};
         }
+        size_t event_slot = n;
+        if (options->event_fd >= 0) {
+            fds[n++] = (struct pollfd){.fd = options->event_fd, .events = POLLIN, .revents = 0};
+        }
         for (size_t i = 0; i < s->count; i++) {
             connection *c = &s->conns[i];
             short events = c->out_used > c->out_sent ? POLLOUT : POLLIN;
             fds[n++] = (struct pollfd){.fd = c->fd, .events = events, .revents = 0};
+            if (c->deadline_ms == INT64_MAX) {
+                continue; /* a subscriber has no deadline */
+            }
             int64_t left = c->deadline_ms - now;
-            int ms = left < 0 ? 0 : (int)left;
+            int ms = left < 0 ? 0 : left > FRAMED_IDLE_MS ? FRAMED_IDLE_MS : (int)left;
             if (timeout < 0 || ms < timeout) {
                 timeout = ms;
             }
@@ -476,7 +566,11 @@ int rvd_serve_with(const rvd_serve_options *options)
             }
             break;
         }
-        size_t first = listening ? 1 : 0;
+        size_t first = event_slot + (options->event_fd >= 0 ? 1 : 0);
+        int events_ready = options->event_fd >= 0 && (fds[event_slot].revents & POLLIN);
+        if (events_ready) {
+            rvd_events_clear_signal();
+        }
         /* Walk the connections from the end, so dropping one (which moves the last into its place) skips nothing. */
         for (size_t k = s->count; k-- > 0;) {
             connection *c = &s->conns[k];
@@ -499,6 +593,9 @@ int rvd_serve_with(const rvd_serve_options *options)
                 set_deadline(c);
             } else if (now_ms() >= c->deadline_ms) {
                 keep = 0; /* a stalled peer never holds the daemon up */
+            }
+            if (keep && c->subscribed && (events_ready || c->out_used == 0) && push_events(c) != 0) {
+                keep = 0;
             }
             if (!keep) {
                 drop(s, k);
@@ -524,6 +621,6 @@ int rvd_serve_with(const rvd_serve_options *options)
 
 int rvd_serve(const char *path, int max_requests)
 {
-    rvd_serve_options options = {path, -1, max_requests, 0, NULL, 0};
+    rvd_serve_options options = {path, -1, max_requests, 0, NULL, 0, -1};
     return rvd_serve_with(&options);
 }

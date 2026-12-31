@@ -12,6 +12,7 @@ typedef struct {
     int idle_exit_seconds;          /* exit after this long with no connection; 0 never */
     const rvd_trust_rule *rules;    /* the trust list; NULL or 0 rules trusts nobody */
     size_t rule_count;
+    int event_fd;                   /* the event journal's wake-up pipe (rvd_events_fd), or -1 for no subscriptions */
 } rvd_serve_options;
 
 /* Serves many connections at once in one poll loop, only for the same user. A connection is either one line request

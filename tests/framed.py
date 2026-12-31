@@ -107,7 +107,7 @@ def concurrency_checks(path):
 
 def run_listening(directory):
     path = directory + "/agent.sock"
-    with subprocess.Popen([DAEMON, "--listen", path, "--trust", directory + "/none.conf"], stderr=subprocess.PIPE) as daemon:
+    with subprocess.Popen([DAEMON, "--listen", path, "--trust", directory + "/none.conf", "--no-libvirt"], stderr=subprocess.PIPE) as daemon:
         try:
             framed_checks(path)
             concurrency_checks(path)
@@ -128,7 +128,7 @@ def run_activated(directory):
         os.environ["LISTEN_PID"] = str(os.getpid())
         os.environ["LISTEN_FDS"] = "1"
 
-    with subprocess.Popen([DAEMON, "--socket-activated", "--idle-exit", "1", "--trust", directory + "/none.conf"],
+    with subprocess.Popen([DAEMON, "--socket-activated", "--idle-exit", "1", "--trust", directory + "/none.conf", "--no-libvirt"],
                           preexec_fn=hand_over, pass_fds=(), close_fds=False, stderr=subprocess.PIPE) as daemon:
         assert line(path, "daemon-capabilities")["protocol"] == 2
         # With no connection for one second the daemon exits by itself; the service manager keeps the socket.
@@ -136,7 +136,9 @@ def run_activated(directory):
     assert os.path.exists(path), "an activated daemon must not remove the socket it was given"
     listener.close()
     # Without a passed socket, --socket-activated refuses to start.
-    assert subprocess.run([DAEMON, "--socket-activated"], capture_output=True).returncode == 1
+    assert subprocess.run([DAEMON, "--socket-activated", "--no-libvirt"], capture_output=True).returncode == 1
+    assert subprocess.run([DAEMON, "--listen", path, "--libvirt", "qemu+ssh://host/system"],
+                          capture_output=True).returncode == 2
     assert subprocess.run([DAEMON], capture_output=True).returncode == 2
 
 
