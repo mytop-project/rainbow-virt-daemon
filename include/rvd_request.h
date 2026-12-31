@@ -18,8 +18,9 @@ typedef struct {
     const char *command;  /* points into the line that was parsed */
 } rvd_request;
 
-/* Parses one request line (no trailing newline). Returns 0 and fills `out`, or -1 for a malformed declaration, an
- * unsupported protocol number or an empty command. */
+/* Parses one request line (no trailing newline). Returns 0 and fills `out`, or -1 for a malformed declaration: an
+ * unsupported protocol number, or a declaration with no command after it. A line without a declaration is protocol 1,
+ * whatever it holds. */
 int rvd_parse_request(const char *line, rvd_request *out);
 
 /* Checks the body of one framed request: not empty, no NUL byte, valid UTF-8, not only white space, and at most

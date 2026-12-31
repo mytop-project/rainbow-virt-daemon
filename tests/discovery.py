@@ -18,6 +18,17 @@ def exchange(path, command):
             return json.loads(line)
 
 
+def closed_without_reply(path, command):
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.settimeout(2)
+        peer.connect(path)
+        try:
+            peer.sendall(command.encode() + b"\n")
+            return peer.recv(1) == b""
+        except (BrokenPipeError, ConnectionResetError):
+            return True
+
+
 def check(path):
     hello = exchange(path, "hello")
     assert hello["callerClass"] == "unknown"
@@ -47,12 +58,15 @@ def check(path):
             assert exchange(path, f"@proto={version} {op}") == expected
     codes = hello["errorCodes"]
     for command, code in [
-        ("@proto=3 hello", "INVALID_REQUEST"), ("hello\0shell", "INVALID_REQUEST"),
+        ("hello\0shell", "INVALID_REQUEST"),
         ("hello shell", "PERMISSION_DENIED"), ("compartment-start abc", "PERMISSION_DENIED"),
-        ("x" * 224, "PERMISSION_DENIED"), ("x" * 225, "INVALID_REQUEST"),
+        ("x" * 224, "PERMISSION_DENIED"),
         ("compartments", "UNSUPPORTED_OPERATION"),
     ]:
         assert exchange(path, command) == {"error": codes[code]}
+    # As the Kotlin daemon did: a malformed declaration gets its refusal, and an oversized line no reply at all.
+    assert exchange(path, "@proto=3 hello") == {"type": "invalid", "reason": "Malformed client declaration"}
+    assert closed_without_reply(path, "x" * 225)
     trusted, providers, action = map(json.loads, subprocess.check_output([sys.argv[2]]).splitlines())
     assert {k: v for k, v in trusted.items() if k != "operations"} == dict(
         {k: v for k, v in hello.items() if k != "operations"}, callerClass="shell")

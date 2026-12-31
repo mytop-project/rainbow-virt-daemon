@@ -41,8 +41,51 @@ jobs:
           path: out/
           if-no-files-found: error
 
+  # The native daemon against the Kotlin daemon's recorded replies (conformance/README.md), for the requests ported so
+  # far (conformance/ported.txt). Same workloads as the recording, and the checker is a trusted client the way the
+  # manager will be: not dumpable, in its own systemd scope, named in a root-owned trust list.
+  conformance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install the build, Podman, the libvirt session and QEMU
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libvirt-dev libssl-dev pkg-config podman libvirt-daemon libvirt-clients qemu-system-x86
+      - name: Build the native daemon
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target rainbow-virt-daemon
+      - name: Compare with the Kotlin recording
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo loginctl enable-linger "$USER"
+          uid=$(id -u)
+          export XDG_RUNTIME_DIR="/run/user/$uid"
+          for _ in $(seq 100); do test -S "$XDG_RUNTIME_DIR/bus" && break; sleep 0.1; done
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          mkdir -m 700 -p "$XDG_RUNTIME_DIR/rainbow-virtd" "$RUNNER_TEMP/inventory" out
+          conformance/setup-fixture.sh out/vars.json "$RUNNER_TEMP/inventory/compartments.json" 2>/dev/null
+          python3="$(readlink -f "$(command -v python3)")"
+          printf 'shell %s /user.slice/user-%s.slice/user@%s.service/rvd-conformance.slice/\n' "$python3" "$uid" "$uid" > trust.conf
+          sudo install -D -o root -g root -m 0644 trust.conf /etc/rainbow-virt-daemon/trust.conf
+          sock="$XDG_RUNTIME_DIR/rainbow-virtd/agent.sock"
+          MYTOP_COMPARTMENTS_FILE="$RUNNER_TEMP/inventory/compartments.json" build/rainbow-virt-daemon --listen "$sock" \
+            --trust /etc/rainbow-virt-daemon/trust.conf --audit "$RUNNER_TEMP/audit.log" 2> out/daemon.log &
+          for _ in $(seq 100); do test -S "$sock" && break; sleep 0.1; done
+          status=0
+          systemd-run --user --scope --quiet --slice=rvd-conformance.slice --unit=rvd-conformance-check -- \
+            "$python3" -I scripts/conformance.py check "$sock" out/vars.json conformance/kotlin-c3e9cea.json \
+            --only-file conformance/ported.txt --not-dumpable --report out/report.json || status=$?
+          grep -c 'class=shell' out/daemon.log || { echo "The checker was never trusted:"; tail -5 out/daemon.log; exit 1; }
+          exit $status
+
   publish:
-    needs: [c]
+    needs: [c, conformance]
     if: contains(fromJSON('["unstable","testing","stable"]'), github.ref_name) && github.ref_type == 'branch'
     runs-on: ubuntu-24.04
     permissions:

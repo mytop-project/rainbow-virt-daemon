@@ -29,8 +29,9 @@ int main(void)
     expect_ok("@proto=1 compartments", 1, "compartments");
     expect_ok("@proto=2 compartments", 2, "compartments");
     expect_ok("@proto=2 compartment-start web", 2, "compartment-start web");
-    expect_refused("");
-    expect_refused("   ");
+    /* An undeclared line is always protocol 1; policy and the reply deal with an empty command. */
+    expect_ok("", 1, "");
+    expect_ok("   ", 1, "   ");
     expect_refused("@proto=");
     expect_refused("@proto=2");
     expect_refused("@proto=2 ");

@@ -12,7 +12,8 @@ that daemon disagree, the daemon's behavior is what clients depend on today, and
   The native runtime does the same with `SO_PEERCRED` and also keeps the socket directory private to the user.
 - One request, one reply, per connection. The request is a single line of UTF-8 ending in a newline, at most 224 bytes.
   The reply is a single JSON object on one line ending in a newline.
-- A reply is at most 16 KiB, except `compartment-statuses` (32 KiB). A request longer than 224 bytes is refused.
+- A reply is at most 16 KiB, except `compartment-statuses` (32 KiB). A request longer than 224 bytes gets no reply: the
+  daemon closes the connection, as the Kotlin daemon did.
 - Timeouts: reading the request and writing the reply each give up after 2 seconds. A slow operation names its own limit.
 
 ## Framed mode (protocol 3, native runtime only)
@@ -56,7 +57,10 @@ no control characters, at most 262144 bytes. Each reply is a frame with the same
   must never be sent a kind or field it does not know, because it may decode strictly.
 - Protocol 2 adds the `INTEGRATED_CONTAINER` kind and the `group` field on a compartment. A protocol 1 client does not see
   integrated containers at all, and a protocol 1 reply omits `group`. A hidden compartment answers as an unknown ID.
-- A malformed `@proto=` prefix, an unsupported number, or an empty command is refused.
+- A malformed `@proto=` prefix, an unsupported number, or a declaration with no command after it is answered
+  `{"type":"invalid","reason":"Malformed client declaration"}`. A line without a declaration is always a command; an
+  empty or unknown one is answered `{"type":"invalid","reason":"Expected start, inspect, or stop"}`, the Kotlin daemon's
+  reply from before compartments existed. A program that is not on the trust list gets the permission error instead.
 
 ## Errors
 
@@ -69,11 +73,22 @@ this shape.
 Sealed replies carry a `"type"` field naming the variant. The native runtime emits the same names and the same field names,
 and does not add fields that a protocol 1 client would reject.
 
+## The Kotlin daemon's requests (tracker #1037, J4b to J4d)
+
+The native daemon answers every request the Kotlin `rainbow-virtd` answered, with the same replies, so clients do not
+notice the switch. `conformance/kotlin-c3e9cea.json` is the reference: replies recorded from the frozen Kotlin daemon.
+`conformance/ported.txt` lists the requests answered so far; CI compares those on every push. A request not ported yet
+gets `{"error": "This command is not available in the native runtime yet."}`. The native operations below (`hello`,
+`libvirt-connections`, `subscribe`, jobs and the audit log) are looked up first.
+
+Programs that are not on the trust list may send every Kotlin request that only reads, as they could before. Requests
+that change a workload need a trusted caller.
+
 ## Operations in replacement step 1 (read only)
 
 ### `daemon-capabilities`
 
-Request: `daemon-capabilities`. Reply: `{"protocol": 2, "compartmentKinds": ["ROOTLESS_PODMAN", "LIBVIRT_QEMU_SESSION", "INTEGRATED_CONTAINER"]}`.
+Request: `daemon-capabilities`. Reply: `{"protocol": 2, "compartmentKinds": ["ROOTLESS_PODMAN", "LIBVIRT_QEMU_SESSION", "LIBVIRT_QEMU_SYSTEM", "INTEGRATED_CONTAINER"]}`.
 `protocol` is the newest wire protocol the daemon speaks. `compartmentKinds` lists every kind it knows, in this order. A client
 that wants to see the kinds beyond the first two declares `@proto=2` on later requests.
 

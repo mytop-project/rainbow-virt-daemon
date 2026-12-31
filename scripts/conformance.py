@@ -253,8 +253,19 @@ def main():
     chk.add_argument("vars")
     chk.add_argument("fixture")
     chk.add_argument("--only", action="append")
+    chk.add_argument("--only-file", help="a file of prefixes, one per line, # for comments")
     chk.add_argument("--report")
+    for parser_ in (rec, chk):
+        parser_.add_argument("--not-dumpable", action="store_true",
+                             help="mark this process not dumpable first, as a trusted client must be")
     args = parser.parse_args()
+    if args.not_dumpable:
+        import ctypes
+        if ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE
+            raise OSError(ctypes.get_errno(), "prctl(PR_SET_DUMPABLE) failed")
+    if args.command == "check" and args.only_file:
+        lines = Path(args.only_file).read_text().splitlines()
+        args.only = (args.only or []) + [l.strip() for l in lines if l.strip() and not l.lstrip().startswith("#")]
     if args.command == "record":
         record(args)
         return 0

@@ -3,6 +3,7 @@
 #include "rvd_libvirt.h"
 #include "rvd_audit.h"
 #include "rvd_jobs.h"
+#include "rvd_compat.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -149,8 +150,8 @@ static void audit_verify(output *out, rvd_class klass)
 static void kinds(output *out, rvd_class klass)
 {
     (void)klass;
-    append(out, "{\"protocol\":%d,\"compartmentKinds\":[\"ROOTLESS_PODMAN\",\"LIBVIRT_QEMU_SESSION\",\"INTEGRATED_CONTAINER\"]}",
-           RVD_MAX_PROTOCOL);
+    append(out, "{\"protocol\":%d,\"compartmentKinds\":[\"ROOTLESS_PODMAN\",\"LIBVIRT_QEMU_SESSION\","
+                "\"LIBVIRT_QEMU_SYSTEM\",\"INTEGRATED_CONTAINER\"]}", RVD_MAX_PROTOCOL);
 }
 
 static void providers(output *out, rvd_class klass)
@@ -250,7 +251,10 @@ static void hello(output *out, rvd_class klass)
 int rvd_operation_known(const char *command)
 {
     const char *rest;
-    return find_operation(command, &rest) >= 0;
+    if (find_operation(command, &rest) >= 0) {
+        return 1;
+    }
+    return rvd_compat_answers(command);
 }
 
 int rvd_reply(const rvd_request *request, rvd_class klass, char *buf, size_t capacity)
@@ -262,6 +266,16 @@ int rvd_reply(const rvd_request *request, rvd_class klass, char *buf, size_t cap
         arguments = rest;
         operations[index].render(&out, klass);
         arguments = "";
+        return out.used;
+    }
+    /* The Kotlin requests, answered as the Kotlin daemon did (rvd_compat.h). */
+    int answered = rvd_compat_reply(request->command, request->protocol == RVD_FRAMED_PROTOCOL ? 2 : request->protocol,
+                                    buf, capacity);
+    if (answered >= 0 || answered == -1) {
+        return answered;
+    }
+    if (answered == RVD_COMPAT_NOT_KOTLIN && request->protocol != RVD_FRAMED_PROTOCOL) {
+        append(&out, "%s", RVD_COMPAT_LEGACY);
         return out.used;
     }
     append(&out, "{\"error\":\"" RVD_UNSUPPORTED "\"}");

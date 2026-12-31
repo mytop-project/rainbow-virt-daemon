@@ -1,0 +1,16 @@
+# Requests the native daemon answers as the Kotlin daemon did, by name prefix. CI compares these on every push; a
+# porting job adds its own here (tracker #1037, J4b to J4d). When every request is listed, J4e removes the Kotlin daemon.
+hello/daemon-capabilities
+hello/managed-container
+hello/desktop-capabilities
+errors/unknown-command
+errors/empty
+errors/bad-protocol
+errors/declaration-only
+errors/blank-command
+errors/oversized
+legacy/
+desktop/
+validate/
+isolation/usage
+policy/

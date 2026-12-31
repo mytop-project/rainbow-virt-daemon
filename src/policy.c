@@ -1,4 +1,5 @@
 #include "rvd_policy.h"
+#include "rvd_compat.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -27,6 +28,10 @@ rvd_decision rvd_decide(rvd_class klass, const char *command)
             if (first_word_is(command, READ_ONLY[i])) {
                 return RVD_ALLOW;
             }
+        }
+        /* The Kotlin daemon's reads stay open to every program of the user, as they were (tracker #1037, J4b). */
+        if (rvd_compat_read_only(command)) {
+            return RVD_ALLOW;
         }
     }
     return RVD_DENY;

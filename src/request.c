@@ -20,9 +20,7 @@ int rvd_parse_request(const char *line, rvd_request *out)
         return -1;
     }
     if (strncmp(line, prefix, sizeof prefix - 1) != 0) {
-        if (blank(line)) {
-            return -1;
-        }
+        /* An undeclared line is always a protocol 1 command, even an empty one, which policy and the reply refuse. */
         out->protocol = 1;
         out->command = line;
         return 0;

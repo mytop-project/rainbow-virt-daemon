@@ -2,6 +2,7 @@
 
 #include "rvd_server.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -60,13 +61,15 @@ static void expect(const char *path, const char *request, const char *wanted)
 
 int main(void)
 {
+    signal(SIGPIPE, SIG_IGN); /* the daemon may close before an oversized request is fully written */
     char path[108];
     snprintf(path, sizeof path, "/tmp/rvd-test-%ld.sock", (long)getpid());
-    const char *kinds = "{\"protocol\":2,\"compartmentKinds\":[\"ROOTLESS_PODMAN\",\"LIBVIRT_QEMU_SESSION\",\"INTEGRATED_CONTAINER\"]}";
+    const char *kinds = "{\"protocol\":2,\"compartmentKinds\":[\"ROOTLESS_PODMAN\",\"LIBVIRT_QEMU_SESSION\","
+                        "\"LIBVIRT_QEMU_SYSTEM\",\"INTEGRATED_CONTAINER\"]}";
 
     pid_t child = fork();
     if (child == 0) {
-        _exit(rvd_serve(path, 6) == 0 ? 0 : 1);
+        _exit(rvd_serve(path, 11) == 0 ? 0 : 1);
     }
     struct stat info;
     for (int waited = 0; waited < 250 && stat(path, &info) != 0; waited++) {
@@ -83,16 +86,27 @@ int main(void)
 
     expect(path, "daemon-capabilities", kinds);
     expect(path, "@proto=2 daemon-capabilities", kinds);
-    expect(path, "@proto=9 daemon-capabilities", "{\"error\":\"The request could not be read.\"}");
+    expect(path, "@proto=9 daemon-capabilities", "{\"type\":\"invalid\",\"reason\":\"Malformed client declaration\"}");
     expect(path, "compartments", "{\"error\":\"This command is not available in the native runtime yet.\"}");
 
     expect(path, "compartment-start abc", "{\"error\":\"This caller is not allowed to do that.\"}");
 
-    /* A request longer than the limit is refused, never answered as if it were shorter. */
+    /* Requests the Kotlin daemon answered, answered as it did, for any program of the user. */
+    expect(path, "managed-container", "{\"id\":null}");
+    expect(path, "resource-policy-preview CONTAINER HIDDEN MANAGED ELEVATED CRITICAL",
+           "{\"type\":\"preview\",\"scenario\":{\"kind\":\"CONTAINER\",\"visibility\":\"HIDDEN\","
+           "\"backgroundPolicy\":\"MANAGED\",\"cpuPressure\":\"ELEVATED\",\"memoryPressure\":\"CRITICAL\"},"
+           "\"recommendations\":[\"LOWER_RELATIVE_CPU_WEIGHT\",\"REQUEST_COOPERATIVE_MEMORY_TRIM\"],"
+           "\"reason\":\"BACKGROUND_PRESSURE\",\"mode\":\"PREVIEW_ONLY\"}");
+    expect(path, "desktop-system-vm", "{\"error\":\"This daemon does not provide desktop-system-vm\"}");
+    /* An unknown command is refused to a program that is not trusted, before Kotlin's own refusal could apply. */
+    expect(path, "nonsense", "{\"error\":\"This caller is not allowed to do that.\"}");
+
+    /* A request longer than the limit is never answered as if it were shorter: the connection closes with no reply. */
     char longest[400];
     memset(longest, 'a', sizeof longest - 1);
     longest[sizeof longest - 1] = '\0';
-    expect(path, longest, "{\"error\":\"The request could not be read.\"}");
+    expect(path, longest, "");
 
     int status = 0;
     waitpid(child, &status, 0);

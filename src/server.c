@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "rvd_server.h"
+#include "rvd_compat.h"
 
 #include "rvd_audit.h"
 #include "rvd_caller.h"
@@ -149,7 +150,8 @@ static void answer_line(server *s, connection *c, char *line)
     rvd_request request;
     s->served++;
     if (rvd_parse_request(line, &request) != 0) {
-        line_error(c, RVD_INVALID);
+        /* Only a declaration can be malformed; the Kotlin daemon answered it this way. */
+        line_reply(c, RVD_COMPAT_MALFORMED, strlen(RVD_COMPAT_MALFORMED));
         return;
     }
     rvd_decision decision = rvd_decide(c->klass, request.command);
@@ -171,25 +173,28 @@ static void answer_line(server *s, connection *c, char *line)
     line_reply(c, reply, (size_t)length);
 }
 
-static void process_line(server *s, connection *c)
+static int process_line(server *s, connection *c)
 {
     size_t scan = c->in_used < LINE_LIMIT + 1 ? c->in_used : LINE_LIMIT + 1;
     for (size_t i = 0; i < scan; i++) {
         if (c->in[i] == '\0') {
             s->served++;
             line_error(c, RVD_INVALID);
-            return;
+            return 0;
         }
         if (c->in[i] == '\n') {
             c->in[i] = '\0';
             answer_line(s, c, c->in);
-            return;
+            return 0;
         }
     }
     if (c->in_used > LINE_LIMIT) {
+        /* Longer than the limit: never answered as if it were shorter. The Kotlin daemon closed the connection without
+         * a reply, and so does this one. */
         s->served++;
-        line_error(c, RVD_INVALID); /* longer than the limit: refused, never answered as if it were shorter */
+        return -1;
     }
+    return 0;
 }
 
 /* ----- framed mode (protocol 3): length-prefixed requests and replies, many per connection ----- */
@@ -363,7 +368,7 @@ static int process_input(server *s, connection *c)
         }
     }
     if (c->mode == MODE_LINE && !c->close_after_write) {
-        process_line(s, c);
+        return process_line(s, c);
     } else if (c->mode == MODE_FRAMED && !c->close_after_write) {
         int result;
         while ((result = process_frame(s, c)) == 1) {

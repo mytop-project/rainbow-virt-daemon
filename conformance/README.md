@@ -30,7 +30,8 @@ then replays the same requests against the same daemon. That second pass must co
 shows the recording is stable before it is used against the native daemon. The recording is uploaded as an artifact
 and checked in here.
 
-Each porting job turns on the comparison for its own requests with `--only PREFIX` in CI. When J4e lands every request
+`conformance/ported.txt` lists the requests the native daemon answers so far, by name prefix; the `conformance` job in
+CI compares those on every push. Each porting job adds its own. When J4e lands every request
 is compared, and the Kotlin daemon is removed.
 
 ## Not on the socket
