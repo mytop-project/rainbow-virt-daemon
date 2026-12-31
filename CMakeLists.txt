@@ -25,6 +25,7 @@ foreach(name version request policy server events libvirt audit jobs)
     add_executable(test_${name} tests/test_${name}.c)
     target_link_libraries(test_${name} rvd)
     add_test(NAME ${name} COMMAND test_${name})
+    set_tests_properties(${name} PROPERTIES TIMEOUT 60)
 endforeach()
 
 add_executable(discovery_fixture tests/discovery_fixture.c)

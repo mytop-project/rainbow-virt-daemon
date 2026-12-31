@@ -69,7 +69,7 @@ int main(void)
 
     pid_t child = fork();
     if (child == 0) {
-        _exit(rvd_serve(path, 11) == 0 ? 0 : 1);
+        _exit(rvd_serve(path, 10) == 0 ? 0 : 1);
     }
     struct stat info;
     for (int waited = 0; waited < 250 && stat(path, &info) != 0; waited++) {
