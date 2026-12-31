@@ -3,7 +3,7 @@ name: CI
 # Builds and tests run here only. Commit to develop; there are no pull requests.
 on:
   push:
-    branches: [develop, main, "ci/**"]
+    branches: [develop, main, "ci/**", unstable, testing, stable]
   workflow_dispatch:
 
 permissions:
@@ -27,3 +27,51 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build
           ctest --test-dir build --output-on-failure
+      - name: Package the tested Linux daemon
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          tar -czf out/rainbow-virt-daemon-linux-x86_64.tar.gz -C build rainbow-virt-daemon
+          printf '%s\n' "$GITHUB_SHA" > out/source-revision.txt
+          (cd out && sha256sum *.tar.gz source-revision.txt > SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rainbow-virt-daemon-linux-x86_64
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    needs: [c]
+    if: contains(fromJSON('["unstable","testing","stable"]'), github.ref_name) && github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rainbow-virt-daemon-linux-x86_64
+          path: out
+      - name: Publish the tested exact-channel artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF_NAME" in unstable|testing|stable) ;; *) exit 1;; esac
+          test "$GITHUB_REF" = "refs/heads/$GITHUB_REF_NAME"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)" = "$GITHUB_SHA"
+          test "$(cat out/source-revision.txt)" = "$GITHUB_SHA"
+          (cd out && sha256sum --check SHA256SUMS)
+          tag="channel-$GITHUB_REF_NAME-$GITHUB_SHA"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "Refusing to overwrite existing tag: $tag" >&2
+            exit 1
+          fi
+          args=(--repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$GITHUB_REF_NAME $GITHUB_SHA" --notes "Tested build of the exact $GITHUB_REF_NAME branch commit $GITHUB_SHA.")
+          if test "$GITHUB_REF_NAME" != stable; then
+            args+=(--prerelease --latest=false)
+          else
+            args+=(--latest)
+          fi
+          gh release create "$tag" out/* "${args[@]}"
