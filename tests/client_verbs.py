@@ -139,6 +139,74 @@ expect("deleting again is refused", r == {"type": DELETE + "Refused",
                                           "reasons": ["Podman cannot find this container. It may already be deleted."]}, r)
 ask("reload-inventory")
 
+# image trust
+r = ask("image-trust", "quay.io/libpod/alpine:latest")
+expect("image-trust answers with the policy's verdict", set(r) == {"reference", "verdict", "matchedScope", "detail"}
+       and r["reference"] == "quay.io/libpod/alpine:latest"
+       and r["verdict"] in ("SIGNATURE_REQUIRED", "ACCEPT_ANYTHING", "REJECTED", "UNKNOWN"), r)
+
+# integrated containers, from specs staged where the manager stages them
+import os
+SPECS = os.path.join(os.environ["XDG_RUNTIME_DIR"], "rainbow-virtd", "specs")
+os.makedirs(SPECS, mode=0o700, exist_ok=True)
+
+
+def stage(name, spec):
+    path = os.path.join(SPECS, name)
+    with open(path, "w") as f:
+        json.dump(spec, f)
+    return path
+
+
+CREATE = "dev.droidtop.shared.containers.agent.IntegratedCreateReply."
+QUADLET = "dev.droidtop.shared.containers.agent.QuadletReply."
+IMAGE = "quay.io/libpod/alpine:latest"
+r = ask("integrated-quadlet", stage("quad.json", {"name": "rvd-quad", "image": IMAGE, "command": ["sleep", "100%"],
+                                                  "limits": {"cpus": 1.5, "memoryMiB": 64}, "network": "NONE"}))
+unit = r.get("unit", "")
+expect("integrated-quadlet renders the unit", r.get("type") == QUADLET + "Rendered"
+       and "ContainerName=rvd-quad\n" in unit and "Pull=never\n" in unit and "Network=none\n" in unit
+       and "PodmanArgs=--memory 64m\n" in unit and "PodmanArgs=--cpus 1.5\n" in unit and "Exec=sleep 100%%\n" in unit
+       and unit.endswith("[Install]\nWantedBy=default.target\n"), r)
+expect("a spec outside the staging folder is refused",
+       failed_with(ask("integrated-quadlet", "/etc/hostname"), "Stage the spec file in $XDG_RUNTIME_DIR/rainbow-virtd/specs"), None)
+expect("the spec's name is checked",
+       failed_with(ask("integrated-create", stage("bad.json", {"name": "-bad", "image": IMAGE}), "conf-bad"),
+                   "Use a container name of 1 to 64 letters, digits, dots, dashes or underscores"), None)
+expect("an unknown spec field is refused",
+       failed_with(ask("integrated-create", stage("odd.json", {"name": "rvd-odd", "image": IMAGE, "privileged": True}), "conf-odd"),
+                   "unknown field: privileged"), None)
+if not os.environ.get("WAYLAND_DISPLAY") and not any(n.startswith("wayland-") for n in os.listdir(os.environ["XDG_RUNTIME_DIR"])):
+    r = ask("integrated-create", stage("display.json", {"name": "rvd-display", "image": IMAGE, "display": True}), "conf-display")
+    expect("display needs a Wayland socket", r == {"type": CREATE + "Refused", "reasons": [
+        "display: no Wayland socket name (WAYLAND_DISPLAY) is available in this session"]}, r)
+
+r = ask("integrated-create", stage("create.json", {"name": "rvd-int2", "image": IMAGE, "network": "NONE"}), "conf-int2")
+made = r.get("containerId", "")
+expect("integrated-create makes and enrols it", r.get("type") == CREATE + "Created" and r.get("compartmentId") == "conf-int2"
+       and r.get("shares") == ["SHARED_HOST_KERNEL"]
+       and entries().get("conf-int2", {}).get("runtime") == {"backend": "INTEGRATED_CONTAINER", "instanceId": made}, r)
+labels = subprocess.run(["podman", "inspect", "--format", "{{index .Config.Labels \"io.mytop.kind\"}}", made],
+                        capture_output=True, text=True).stdout.strip()
+expect("the container carries the integrated label", labels == "integrated", labels)
+r = ask("container-delete", "conf-int2", "INTEGRATED_CONTAINER", made)
+expect("the integrated container is deleted", r.get("type") == DELETE + "Deleted", r)
+
+adopted = subprocess.run(["podman", "create", "--name", "rvd-adopt", "--network=none", "--label", "io.mytop.kind=integrated",
+                          IMAGE, "true"], check=True, capture_output=True, text=True).stdout.strip()
+r = ask("integrated-adopt", "rvd-conformance-box", "conf-boxtwo")
+expect("adopting a container without the label is refused", r == {"type": CREATE + "Refused", "reasons": [
+    "rvd-conformance-box is not an integrated container made by Mytop; it was not enrolled"]}, r)
+r = ask("integrated-adopt", "rvd-adopt", "conf-adopt")
+expect("integrated-adopt enrols a labelled container", r == {"type": CREATE + "Created", "compartmentId": "conf-adopt",
+       "containerId": adopted, "shares": [], "notes": [
+           "Adopted a container started by systemd. Read its isolation details for what it shares; none is claimed."]}, r)
+r = ask("integrated-adopt", "rvd-nothing", "conf-nothing")
+expect("adopting a missing container fails", r == {"type": CREATE + "Failed",
+       "reason": "No container named rvd-nothing. Start its unit first."}, r)
+ask("container-delete", "conf-adopt", "INTEGRATED_CONTAINER", adopted)
+ask("reload-inventory")
+
 if failures:
     print("%d failed: %s" % (len(failures), ", ".join(failures)))
     sys.exit(1)

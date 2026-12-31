@@ -1,11 +1,18 @@
 #define _GNU_SOURCE
 
 #include "rvd_clientverbs.h"
+#include "rvd_hostinfo.h"
 #include "rvd_inventory.h"
 #include "rvd_observe.h"
 #include "rvd_providers.h"
 
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <json-c/json.h>
+#include <limits.h>
+#include <pwd.h>
+#include <sys/stat.h>
 #include <libvirt/libvirt.h>
 #include <libvirt/virterror.h>
 #include <stdarg.h>
@@ -965,6 +972,1312 @@ static int container_delete(const arguments *a, output *out)
     return out->used;
 }
 
+/* ----- image trust (Kotlin ImageTrust.kt) ----- */
+
+typedef struct {
+    const char *verdict;     /* SIGNATURE_REQUIRED, ACCEPT_ANYTHING, REJECTED or UNKNOWN */
+    char scope[512];         /* empty when the default applied or nothing matched */
+    char detail[900];
+} image_trust;
+
+/* The policy file Podman would read for the user: their own first, then the system's. NULL when none can be read. */
+static char *read_policy(void)
+{
+    char paths[3][4200];
+    size_t n = 0;
+    const char *config = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+    if (config != NULL && config[0] == '/') {
+        snprintf(paths[n++], sizeof paths[0], "%.4000s/containers/policy.json", config);
+    }
+    if (home != NULL && home[0] == '/') {
+        snprintf(paths[n++], sizeof paths[0], "%.4000s/.config/containers/policy.json", home);
+    }
+    snprintf(paths[n++], sizeof paths[0], "/etc/containers/policy.json");
+    for (size_t i = 0; i < n; i++) {
+        FILE *f = fopen(paths[i], "re");
+        if (f == NULL) {
+            continue;
+        }
+        char *text = malloc(1 << 20);
+        size_t used = text ? fread(text, 1, (1 << 20) - 1, f) : 0;
+        int too_big = text != NULL && used == (1 << 20) - 1 && fgetc(f) != EOF;
+        int failed_read = ferror(f);
+        fclose(f);
+        if (text == NULL || too_big || failed_read) {
+            free(text);
+            continue;
+        }
+        text[used] = '\0';
+        return text;
+    }
+    return NULL;
+}
+
+/* `registry/ns/repo:tag@sha256:...` as the scopes a policy may name, most specific first (Kotlin policyScopes). */
+static size_t policy_scopes(const char *reference, char scopes[][512], size_t max)
+{
+    char no_digest[512], without_tag[512];
+    snprintf(no_digest, sizeof no_digest, "%.*s", (int)strcspn(reference, "@"), reference);
+    const char *slash = strrchr(no_digest, '/'), *colon = strrchr(no_digest, ':');
+    size_t cut = colon != NULL && (slash == NULL || colon > slash) ? (size_t)(colon - no_digest) : strlen(no_digest);
+    snprintf(without_tag, sizeof without_tag, "%.*s", (int)cut, no_digest);
+    size_t n = 0;
+#define ADD_SCOPE(text)                                                                                                \
+    do {                                                                                                               \
+        int seen = 0;                                                                                                  \
+        for (size_t k = 0; k < n; k++) {                                                                               \
+            seen |= strcmp(scopes[k], (text)) == 0;                                                                    \
+        }                                                                                                              \
+        if (!seen && n < max) {                                                                                        \
+            snprintf(scopes[n++], 512, "%s", (text));                                                                  \
+        }                                                                                                              \
+    } while (0)
+    if (strcmp(reference, without_tag) != 0) {
+        ADD_SCOPE(reference);
+    }
+    if (strcmp(no_digest, without_tag) != 0 && strcmp(no_digest, reference) != 0) {
+        ADD_SCOPE(no_digest);
+    }
+    char current[512];
+    snprintf(current, sizeof current, "%s", without_tag);
+    for (;;) {
+        ADD_SCOPE(current);
+        char *last = strrchr(current, '/');
+        if (last == NULL) {
+            break;
+        }
+        *last = '\0';
+    }
+#undef ADD_SCOPE
+    return n;
+}
+
+static void evaluate_trust(const char *reference, const char *policy, image_trust *t)
+{
+    memset(t, 0, sizeof *t);
+    t->verdict = "UNKNOWN";
+    if (policy == NULL) {
+        snprintf(t->detail, sizeof t->detail, "No containers policy.json could be read");
+        return;
+    }
+    json_object *root = json_tokener_parse(policy);
+    if (root == NULL || !json_object_is_type(root, json_type_object)) {
+        json_object_put(root);
+        snprintf(t->detail, sizeof t->detail, "The containers policy.json is not valid");
+        return;
+    }
+    json_object *transports = NULL, *docker = NULL, *rules = NULL;
+    if (json_object_object_get_ex(root, "transports", &transports) && json_object_is_type(transports, json_type_object) &&
+        json_object_object_get_ex(transports, "docker", &docker) && !json_object_is_type(docker, json_type_object)) {
+        docker = NULL;
+    }
+    char scopes[64][512];
+    size_t count = policy_scopes(reference, scopes, 64);
+    for (size_t i = 0; docker != NULL && i < count && t->scope[0] == '\0'; i++) {
+        if (json_object_object_get_ex(docker, scopes[i], NULL)) {
+            snprintf(t->scope, sizeof t->scope, "%s", scopes[i]);
+        }
+    }
+    if (t->scope[0] != '\0') {
+        json_object_object_get_ex(docker, t->scope, &rules);
+    } else {
+        json_object_object_get_ex(root, "default", &rules);
+    }
+    if (rules == NULL || !json_object_is_type(rules, json_type_array)) {
+        snprintf(t->detail, sizeof t->detail, "The policy has no usable rule for this image");
+        json_object_put(root);
+        return;
+    }
+    const char *where = t->scope[0] ? t->scope : "default";
+    size_t n = json_object_array_length(rules);
+    int reject = 0, all_insecure = 1, all_signed = 1;
+    char types[400] = "";
+    for (size_t i = 0; i < n; i++) {
+        json_object *rule = json_object_array_get_idx(rules, i), *type = NULL;
+        const char *name = json_object_is_type(rule, json_type_object) && json_object_object_get_ex(rule, "type", &type) &&
+                                   !json_object_is_type(type, json_type_object) && !json_object_is_type(type, json_type_array) &&
+                                   !json_object_is_type(type, json_type_null)
+                               ? json_object_get_string(type)
+                               : NULL;
+        reject |= name != NULL && strcmp(name, "reject") == 0;
+        all_insecure &= name != NULL && strcmp(name, "insecureAcceptAnything") == 0;
+        int signature = name != NULL && (strcmp(name, "signedBy") == 0 || strcmp(name, "sigstoreSigned") == 0);
+        all_signed &= signature;
+        if (signature && strstr(types, name) == NULL) {
+            size_t used = strlen(types);
+            snprintf(types + used, sizeof types - used, "%s%s", used ? ", " : "", name);
+        }
+    }
+    if (n == 0) {
+        snprintf(t->detail, sizeof t->detail, "The rule for %s lists no requirements", where);
+    } else if (reject) {
+        t->verdict = "REJECTED";
+        snprintf(t->detail, sizeof t->detail, "The policy rejects %s", where);
+    } else if (all_insecure) {
+        t->verdict = "ACCEPT_ANYTHING";
+        snprintf(t->detail, sizeof t->detail, "The policy for %s accepts any image without a check", where);
+    } else if (all_signed) {
+        t->verdict = "SIGNATURE_REQUIRED";
+        snprintf(t->detail, sizeof t->detail, "The policy for %s requires a signature: %s", where, types);
+    } else {
+        snprintf(t->detail, sizeof t->detail, "The policy for %s mixes requirements this check does not evaluate", where);
+    }
+    json_object_put(root);
+}
+
+static int may_fetch(const image_trust *t, int accept_unverified)
+{
+    return strcmp(t->verdict, "SIGNATURE_REQUIRED") == 0 || (accept_unverified && strcmp(t->verdict, "REJECTED") != 0);
+}
+
+static int image_trust_verb(const arguments *a, output *out)
+{
+    if (a->argc != 2) {
+        return failed(out, "Usage: rainbow-virtd image-trust IMAGE");
+    }
+    char *policy = read_policy();
+    image_trust t;
+    evaluate_trust(a->argv[1], policy, &t);
+    free(policy);
+    put(out, "{\"reference\":");
+    put_string(out, a->argv[1]);
+    put(out, ",\"verdict\":\"%s\",\"matchedScope\":", t.verdict);
+    put_nullable(out, t.scope);
+    put(out, ",\"detail\":");
+    put_string(out, t.detail);
+    put(out, "}");
+    return out->used;
+}
+
+/* ----- integrated containers (Kotlin IntegratedCreate.kt, QuadletUnit.kt) ----- */
+
+typedef struct {
+    char host[4097];
+    char container[4097];
+    int read_only;
+} shared_folder;
+
+typedef struct {
+    char name[65];
+    char image[256];
+    int pull_missing;
+    int home;                 /* 0 none, 1 read-only, 2 read-write */
+    shared_folder folders[16];
+    size_t folder_count;
+    int display, audio;
+    int gpu;                  /* 0 none, 1 DRI, 2 NVIDIA_CDI, 3 DRI_AND_NVIDIA_CDI */
+    char devices[16][129];
+    size_t device_count;
+    int network;              /* 0 default, 1 host, 2 none */
+    long long memory_mib;     /* -1 when unset */
+    double cpus;              /* <= 0 when unset */
+    long long pids;           /* -1 when unset */
+    char *command[65];
+    size_t command_count;
+    int accept_unverified;
+    json_object *root;
+} integrated_spec;
+
+static int box_name_text(const char *name)
+{
+    return valid_box_name(name);
+}
+
+static int image_text(const char *image)
+{
+    size_t n = strlen(image);
+    return n >= 1 && n <= 255 && ((image[0] >= 'a' && image[0] <= 'z') || (image[0] >= '0' && image[0] <= '9')) &&
+           strspn(image, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/@:-") == n;
+}
+
+static int control_free(const char *text)
+{
+    const unsigned char *p = (const unsigned char *)text;
+    uint32_t cp;
+    while (*p) {
+        if (!decode_utf8(&p, &cp) || cp < 0x20 || (cp >= 0x7F && cp <= 0x9F)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Kotlin requireSafeMountPath. */
+static int safe_mount_path(const char *path)
+{
+    size_t n = strlen(path);
+    if (path[0] != '/' || n > 4096 || !control_free(path) || strchr(path, ':') != NULL || strchr(path, ',') != NULL) {
+        return 0;
+    }
+    char joined[4200];
+    snprintf(joined, sizeof joined, "%s/", path);
+    return strstr(joined, "/../") == NULL;
+}
+
+static int pick_name(json_object *value, const char *const *names, size_t count, int *out)
+{
+    if (!json_object_is_type(value, json_type_string)) {
+        return 0;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(json_object_get_string(value), names[i]) == 0) {
+            *out = (int)i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int whole(json_object *value, long long *out)
+{
+    if (!json_object_is_type(value, json_type_int)) {
+        return 0;
+    }
+    *out = json_object_get_int64(value);
+    return 1;
+}
+
+/* Reads a staged spec file: a regular file of at most 64 KiB owned by the user in $XDG_RUNTIME_DIR/rainbow-virtd/specs.
+ * Returns the text (to free), or NULL with the reason. */
+static char *read_spec(const char *path, char *reason, size_t size)
+{
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    char specs[4200], real_specs[PATH_MAX], real_path[PATH_MAX];
+    if (runtime == NULL || runtime[0] != '/') {
+        snprintf(reason, size, "XDG_RUNTIME_DIR is required");
+        return NULL;
+    }
+    snprintf(specs, sizeof specs, "%.4000s/rainbow-virtd/specs", runtime);
+    size_t length;
+    if (realpath(specs, real_specs) == NULL || realpath(path, real_path) == NULL ||
+        strncmp(real_path, real_specs, (length = strlen(real_specs))) != 0 || real_path[length] != '/') {
+        snprintf(reason, size, "Stage the spec file in $XDG_RUNTIME_DIR/rainbow-virtd/specs");
+        return NULL;
+    }
+    FILE *f = fopen(real_path, "re");
+    struct stat info;
+    if (f == NULL || fstat(fileno(f), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size > 64 * 1024 ||
+        info.st_uid != getuid()) {
+        if (f != NULL) {
+            fclose(f);
+        }
+        snprintf(reason, size, "Use a spec file of at most 64 KiB");
+        return NULL;
+    }
+    char *text = malloc((size_t)info.st_size + 1);
+    size_t got = text ? fread(text, 1, (size_t)info.st_size, f) : 0;
+    fclose(f);
+    if (text == NULL || got != (size_t)info.st_size) {
+        free(text);
+        snprintf(reason, size, "Use a spec file of at most 64 KiB");
+        return NULL;
+    }
+    text[got] = '\0';
+    return text;
+}
+
+/* Kotlin IntegratedSpec decoding and its checks. Returns 0, or -1 with the reason. */
+static int parse_integrated_spec(const char *text, integrated_spec *s, char *reason, size_t size)
+{
+    memset(s, 0, sizeof *s);
+    s->memory_mib = -1;
+    s->pids = -1;
+    s->root = json_tokener_parse(text);
+    if (s->root == NULL || !json_object_is_type(s->root, json_type_object)) {
+        snprintf(reason, size, "The spec is not a JSON object");
+        return -1;
+    }
+    static const char *const KEYS[] = {"name", "image", "pull", "home", "folders", "display", "audio", "gpu", "devices",
+                                       "network", "limits", "command", "acceptUnverifiedImage"};
+    json_object_object_foreach(s->root, key, value)
+    {
+        int known = 0;
+        for (size_t i = 0; i < sizeof KEYS / sizeof KEYS[0]; i++) {
+            known |= strcmp(key, KEYS[i]) == 0;
+        }
+        if (!known) {
+            snprintf(reason, size, "The spec has an unknown field: %.200s", key);
+            return -1;
+        }
+        (void)value;
+    }
+    json_object *v;
+    if (!json_object_object_get_ex(s->root, "name", &v) || !json_object_is_type(v, json_type_string) ||
+        !json_object_object_get_ex(s->root, "image", NULL)) {
+        snprintf(reason, size, "The spec needs a name and an image");
+        return -1;
+    }
+    snprintf(s->name, sizeof s->name, "%.64s", json_object_get_string(v));
+    const char *name = json_object_get_string(v);
+    json_object_object_get_ex(s->root, "image", &v);
+    if (!json_object_is_type(v, json_type_string)) {
+        snprintf(reason, size, "The spec needs a name and an image");
+        return -1;
+    }
+    const char *image = json_object_get_string(v);
+    static const char *const PULLS[] = {"NEVER", "MISSING"};
+    static const char *const HOMES[] = {"NONE", "READ_ONLY", "READ_WRITE"};
+    static const char *const GPUS[] = {"NONE", "DRI", "NVIDIA_CDI", "DRI_AND_NVIDIA_CDI"};
+    static const char *const NETWORKS[] = {"DEFAULT", "HOST", "NONE"};
+    if ((json_object_object_get_ex(s->root, "pull", &v) && !pick_name(v, PULLS, 2, &s->pull_missing)) ||
+        (json_object_object_get_ex(s->root, "home", &v) && !pick_name(v, HOMES, 3, &s->home)) ||
+        (json_object_object_get_ex(s->root, "gpu", &v) && !pick_name(v, GPUS, 4, &s->gpu)) ||
+        (json_object_object_get_ex(s->root, "network", &v) && !pick_name(v, NETWORKS, 3, &s->network))) {
+        snprintf(reason, size, "The spec names an unknown choice");
+        return -1;
+    }
+    const char *flags[] = {"display", "audio", "acceptUnverifiedImage"};
+    int *targets[] = {&s->display, &s->audio, &s->accept_unverified};
+    for (int i = 0; i < 3; i++) {
+        if (json_object_object_get_ex(s->root, flags[i], &v)) {
+            if (!json_object_is_type(v, json_type_boolean)) {
+                snprintf(reason, size, "The spec's %s must be true or false", flags[i]);
+                return -1;
+            }
+            *targets[i] = json_object_get_boolean(v);
+        }
+    }
+    /* limits: ResourceLimits checks come when it is built, before the spec's own */
+    if (json_object_object_get_ex(s->root, "limits", &v)) {
+        if (!json_object_is_type(v, json_type_object)) {
+            snprintf(reason, size, "The spec's limits must be an object");
+            return -1;
+        }
+        json_object *x;
+        json_object_object_foreach(v, lkey, lvalue)
+        {
+            if (strcmp(lkey, "memoryMiB") != 0 && strcmp(lkey, "cpus") != 0 && strcmp(lkey, "pidsLimit") != 0) {
+                snprintf(reason, size, "The spec has an unknown field: limits.%.200s", lkey);
+                return -1;
+            }
+            (void)lvalue;
+        }
+        if (json_object_object_get_ex(v, "memoryMiB", &x) && !json_object_is_type(x, json_type_null) &&
+            (!whole(x, &s->memory_mib) || s->memory_mib < 16 || s->memory_mib > 4194304)) {
+            snprintf(reason, size, "Use 16 MiB to 4 TiB of memory");
+            return -1;
+        }
+        if (json_object_object_get_ex(v, "cpus", &x) && !json_object_is_type(x, json_type_null)) {
+            if (!json_object_is_type(x, json_type_double) && !json_object_is_type(x, json_type_int)) {
+                snprintf(reason, size, "Use more than 0 and at most 1024 CPUs");
+                return -1;
+            }
+            s->cpus = json_object_get_double(x);
+            if (!(s->cpus > 0.0 && s->cpus <= 1024.0)) {
+                snprintf(reason, size, "Use more than 0 and at most 1024 CPUs");
+                return -1;
+            }
+        }
+        if (json_object_object_get_ex(v, "pidsLimit", &x) && !json_object_is_type(x, json_type_null) &&
+            (!whole(x, &s->pids) || s->pids < 1 || s->pids > 4194304)) {
+            snprintf(reason, size, "Use a process limit of 1 to 4194304");
+            return -1;
+        }
+    }
+    if (json_object_object_get_ex(s->root, "folders", &v)) {
+        if (!json_object_is_type(v, json_type_array)) {
+            snprintf(reason, size, "The spec's folders must be a list");
+            return -1;
+        }
+        for (size_t i = 0; i < json_object_array_length(v); i++) {
+            json_object *f = json_object_array_get_idx(v, i), *h = NULL, *c = NULL, *r = NULL;
+            if (!json_object_is_type(f, json_type_object) || !json_object_object_get_ex(f, "hostPath", &h) ||
+                !json_object_object_get_ex(f, "containerPath", &c) || !json_object_is_type(h, json_type_string) ||
+                !json_object_is_type(c, json_type_string) ||
+                (json_object_object_get_ex(f, "readOnly", &r) && !json_object_is_type(r, json_type_boolean))) {
+                snprintf(reason, size, "Each shared folder needs a hostPath and a containerPath");
+                return -1;
+            }
+            if (!safe_mount_path(json_object_get_string(h))) {
+                snprintf(reason, size, "Host folder must be an absolute path without colons, commas, control characters or .. segments");
+                return -1;
+            }
+            if (!safe_mount_path(json_object_get_string(c))) {
+                snprintf(reason, size,
+                         "Container folder must be an absolute path without colons, commas, control characters or .. segments");
+                return -1;
+            }
+            if (s->folder_count < 16) {
+                shared_folder *sf = &s->folders[s->folder_count];
+                snprintf(sf->host, sizeof sf->host, "%s", json_object_get_string(h));
+                snprintf(sf->container, sizeof sf->container, "%s", json_object_get_string(c));
+                sf->read_only = r == NULL || json_object_get_boolean(r);
+            }
+            s->folder_count++;
+        }
+    }
+    size_t devices = 0;
+    int devices_ok = 1;
+    if (json_object_object_get_ex(s->root, "devices", &v)) {
+        if (!json_object_is_type(v, json_type_array)) {
+            snprintf(reason, size, "The spec's devices must be a list");
+            return -1;
+        }
+        devices = json_object_array_length(v);
+        for (size_t i = 0; i < devices; i++) {
+            json_object *d = json_object_array_get_idx(v, i);
+            if (!json_object_is_type(d, json_type_string)) {
+                snprintf(reason, size, "The spec's devices must be a list of paths");
+                return -1;
+            }
+            const char *path = json_object_get_string(d);
+            size_t n = strlen(path);
+            devices_ok &= strncmp(path, "/dev/", 5) == 0 && n <= 128 &&
+                          strspn(path, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./-") == n &&
+                          strstr(path, "..") == NULL;
+            if (i < 16) {
+                snprintf(s->devices[i], sizeof s->devices[i], "%.128s", path);
+            }
+        }
+        s->device_count = devices < 16 ? devices : 16;
+    }
+    int command_given = json_object_object_get_ex(s->root, "command", &v);
+    size_t command_count = 0;
+    int command_ok = 1;
+    if (command_given) {
+        if (!json_object_is_type(v, json_type_array)) {
+            snprintf(reason, size, "The spec's command must be a list");
+            return -1;
+        }
+        command_count = json_object_array_length(v);
+        for (size_t i = 0; i < command_count; i++) {
+            json_object *c = json_object_array_get_idx(v, i);
+            if (!json_object_is_type(c, json_type_string)) {
+                snprintf(reason, size, "The spec's command must be a list of strings");
+                return -1;
+            }
+            const char *arg = json_object_get_string(c);
+            command_ok &= strlen(arg) <= 1024 * 4 && control_free(arg);
+            if (i < 64) {
+                s->command[i] = (char *)arg;
+            }
+        }
+    } else {
+        static char sleep_word[] = "sleep", infinity[] = "infinity";
+        s->command[0] = sleep_word;
+        s->command[1] = infinity;
+        command_count = 2;
+    }
+    s->command_count = command_count < 64 ? command_count : 64;
+    /* The IntegratedSpec init checks, in their order. */
+    if (!box_name_text(name)) {
+        snprintf(reason, size, "Use a container name of 1 to 64 letters, digits, dots, dashes or underscores");
+        return -1;
+    }
+    if (!image_text(image)) {
+        snprintf(reason, size, "Use a plain image reference");
+        return -1;
+    }
+    snprintf(s->image, sizeof s->image, "%s", image);
+    if (s->folder_count > 16 || devices > 16) {
+        snprintf(reason, size, "Share at most 16 folders and 16 devices");
+        return -1;
+    }
+    if (!devices_ok) {
+        snprintf(reason, size, "Use device nodes under /dev");
+        return -1;
+    }
+    if (command_count == 0 || command_count > 64 || !command_ok) {
+        snprintf(reason, size, "Use a command of up to 64 arguments");
+        return -1;
+    }
+    return 0;
+}
+
+/* The session facts the container is wired to (Kotlin SessionFacts). */
+typedef struct {
+    char home[4097];
+    char runtime[4097];
+    char wayland[64];        /* empty when no single Wayland socket is known */
+} session_facts;
+
+static void session(session_facts *f)
+{
+    memset(f, 0, sizeof *f);
+    struct passwd *pw = getpwuid(getuid());
+    snprintf(f->home, sizeof f->home, "%s", pw && pw->pw_dir ? pw->pw_dir : "");
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    char real[PATH_MAX];
+    snprintf(f->runtime, sizeof f->runtime, "%s", runtime && realpath(runtime, real) ? real : (runtime ? runtime : ""));
+    /* The Kotlin client used its caller's WAYLAND_DISPLAY. The daemon uses its own, or else the one wayland-N socket in
+     * the runtime directory; with several it does not guess. */
+    const char *wayland = getenv("WAYLAND_DISPLAY");
+    if (wayland != NULL && strchr(wayland, '/') == NULL) {
+        snprintf(f->wayland, sizeof f->wayland, "%.60s", wayland);
+        return;
+    }
+    DIR *dir = runtime ? opendir(runtime) : NULL;
+    int found = 0;
+    struct dirent *e;
+    while (dir != NULL && (e = readdir(dir)) != NULL) {
+        size_t n = strlen(e->d_name);
+        if (n > 8 && n < 40 && strncmp(e->d_name, "wayland-", 8) == 0 && strspn(e->d_name + 8, "0123456789") == n - 8) {
+            found++;
+            snprintf(f->wayland, sizeof f->wayland, "%.60s", e->d_name);
+        }
+    }
+    if (dir != NULL) {
+        closedir(dir);
+    }
+    if (found != 1) {
+        f->wayland[0] = '\0';
+    }
+}
+
+static int wayland_name(const char *name)
+{
+    size_t n = strlen(name);
+    return n > 8 && strncmp(name, "wayland-", 8) == 0 && strspn(name + 8, "0123456789") == n - 8;
+}
+
+/* Java's Double.toString for the CPU count: the shortest form that reads back, with ".0" for a whole number. */
+static void java_double(double value, char *out, size_t size)
+{
+    for (int precision = 1; precision <= 17; precision++) {
+        snprintf(out, size, "%.*g", precision, value);
+        if (strtod(out, NULL) == value) {
+            break;
+        }
+    }
+    if (strchr(out, 'e') == NULL && strchr(out, '.') == NULL) {
+        size_t n = strlen(out);
+        snprintf(out + n, size - n, ".0");
+    }
+}
+
+typedef struct {
+    char *argv[200];
+    size_t argc;
+    char storage[64][8400];
+    size_t used;
+} podman_args;
+
+static void arg(podman_args *p, const char *text)
+{
+    if (p->argc < 199) {
+        p->argv[p->argc++] = (char *)text;
+    }
+}
+
+static const char *own(podman_args *p, const char *format, ...)
+{
+    if (p->used >= 64) {
+        return "";
+    }
+    va_list args;
+    va_start(args, format);
+    vsnprintf(p->storage[p->used], sizeof p->storage[0], format, args);
+    va_end(args);
+    return p->storage[p->used++];
+}
+
+/* Kotlin integratedCreateArguments. Problems go into `problems` (one per line). */
+static void create_arguments(const integrated_spec *s, const session_facts *f, podman_args *p, char *problems, size_t size)
+{
+    problems[0] = '\0';
+    p->argc = 0;
+    p->used = 0;
+    arg(p, "/usr/bin/podman");
+    arg(p, "--remote=false");
+    arg(p, "container");
+    arg(p, "create");
+    arg(p, "--name");
+    arg(p, s->name);
+    arg(p, s->pull_missing ? "--pull=missing" : "--pull=never");
+    arg(p, "--userns=keep-id");
+    arg(p, "--label");
+    arg(p, "io.mytop.kind=integrated");
+    arg(p, "--security-opt");
+    arg(p, "no-new-privileges");
+    if (s->network == 1) {
+        arg(p, "--network");
+        arg(p, "host");
+    } else if (s->network == 2) {
+        arg(p, "--network");
+        arg(p, "none");
+    }
+    if (s->home != 0) {
+        arg(p, "-v");
+        arg(p, s->home == 1 ? own(p, "%s:%s:ro", f->home, f->home) : own(p, "%s:%s", f->home, f->home));
+    }
+    for (size_t i = 0; i < s->folder_count; i++) {
+        arg(p, "-v");
+        arg(p, own(p, "%s:%s%s", s->folders[i].host, s->folders[i].container, s->folders[i].read_only ? ":ro" : ""));
+    }
+    if (s->display) {
+        if (!wayland_name(f->wayland)) {
+            snprintf(problems, size, "display: no Wayland socket name (WAYLAND_DISPLAY) is available in this session");
+        } else {
+            arg(p, "-v");
+            arg(p, own(p, "%s/%s:%s/%s", f->runtime, f->wayland, f->runtime, f->wayland));
+            arg(p, "-e");
+            arg(p, own(p, "WAYLAND_DISPLAY=%s", f->wayland));
+            arg(p, "-e");
+            arg(p, own(p, "XDG_RUNTIME_DIR=%s", f->runtime));
+            arg(p, "-v");
+            arg(p, "/tmp/.X11-unix:/tmp/.X11-unix");
+        }
+    }
+    if (s->audio) {
+        arg(p, "-v");
+        arg(p, own(p, "%s/pipewire-0:%s/pipewire-0", f->runtime, f->runtime));
+        arg(p, "-e");
+        arg(p, own(p, "XDG_RUNTIME_DIR=%s", f->runtime));
+    }
+    if (s->gpu == 1 || s->gpu == 3) {
+        arg(p, "--device");
+        arg(p, "/dev/dri");
+    }
+    if (s->gpu == 2 || s->gpu == 3) {
+        arg(p, "--device");
+        arg(p, "nvidia.com/gpu=all");
+    }
+    for (size_t i = 0; i < s->device_count; i++) {
+        arg(p, "--device");
+        arg(p, s->devices[i]);
+    }
+    if (s->memory_mib >= 0) {
+        arg(p, "--memory");
+        arg(p, own(p, "%lldm", s->memory_mib));
+    }
+    if (s->cpus > 0) {
+        char cpus[40];
+        java_double(s->cpus, cpus, sizeof cpus);
+        arg(p, "--cpus");
+        arg(p, own(p, "%s", cpus));
+    }
+    if (s->pids >= 0) {
+        arg(p, "--pids-limit");
+        arg(p, own(p, "%lld", s->pids));
+    }
+    arg(p, "--");
+    arg(p, s->image);
+    for (size_t i = 0; i < s->command_count; i++) {
+        arg(p, s->command[i]);
+    }
+    p->argv[p->argc] = NULL;
+}
+
+static void put_list_item(output *out, int *first, const char *text)
+{
+    put(out, "%s", *first ? "" : ",");
+    put_string(out, text);
+    *first = 0;
+}
+
+/* Kotlin declaredShares. */
+static void put_declared_shares(output *out, const integrated_spec *s)
+{
+    int first = 1;
+    put(out, "[");
+    put_list_item(out, &first, "SHARED_HOST_KERNEL");
+    if (s->home != 0) {
+        put_list_item(out, &first, "SHARED_HOME_DIRECTORY");
+    }
+    if (s->folder_count > 0) {
+        put_list_item(out, &first, "HOST_FILESYSTEM_PASSTHROUGH");
+    }
+    if (s->display) {
+        put_list_item(out, &first, "SHARED_DISPLAY_SOCKET");
+    }
+    if (s->audio) {
+        put_list_item(out, &first, "SHARED_AUDIO_SOCKET");
+    }
+    if (s->gpu == 1 || s->gpu == 3) {
+        put_list_item(out, &first, "HOST_GPU_DRI");
+    }
+    if (s->gpu == 2 || s->gpu == 3) {
+        put_list_item(out, &first, "HOST_GPU_NVIDIA");
+    }
+    if (s->gpu != 0 || s->device_count > 0) {
+        put_list_item(out, &first, "HOST_DEVICE_NODES");
+    }
+    if (s->network == 1) {
+        put_list_item(out, &first, "HOST_NAMESPACES");
+    }
+    put(out, "]");
+}
+
+/* The host facilities the spec relies on (Kotlin integratedHostRequirements and integratedDeviceProblems), appended
+ * to `problems` one per line. */
+static void host_problems(const integrated_spec *s, char *problems, size_t size)
+{
+    size_t used = strlen(problems);
+#define PROBLEM(...)                                                                                                   \
+    do {                                                                                                               \
+        if (used < size) {                                                                                             \
+            int n_ = snprintf(problems + used, size - used, "%s", used ? "\n" : "");                                  \
+            used += n_ > 0 ? (size_t)n_ : 0;                                                                           \
+            n_ = used < size ? snprintf(problems + used, size - used, __VA_ARGS__) : 0;                               \
+            used += n_ > 0 ? (size_t)n_ : 0;                                                                           \
+        }                                                                                                              \
+    } while (0)
+    if (s->pull_missing) {
+        char *policy = read_policy();
+        image_trust t;
+        evaluate_trust(s->image, policy, &t);
+        free(policy);
+        if (!may_fetch(&t, s->accept_unverified)) {
+            PROBLEM("Image %s: %s. Set acceptUnverifiedImage to fetch it anyway, or pull a signed image first.", s->image,
+                    t.detail);
+        }
+    }
+    size_t capacity = 1 << 20;
+    char *report = malloc(capacity);
+    int length = report ? rvd_host_capabilities_reply(report, capacity) : -1;
+    json_object *root = length > 0 ? json_tokener_parse(report) : NULL;
+    free(report);
+    json_object *videos = NULL, *usb = NULL, *evidence = NULL;
+    if (root != NULL) {
+        json_object_object_get_ex(root, "videoNodes", &videos);
+        json_object_object_get_ex(root, "usbNodes", &usb);
+        json_object_object_get_ex(root, "evidence", &evidence);
+    }
+    for (size_t i = 0; i < s->device_count; i++) {
+        const char *path = s->devices[i];
+        int video = strncmp(path, "/dev/video", 10) == 0 && path[10] != '\0' && strspn(path + 10, "0123456789") == strlen(path + 10);
+        int usb_node = strlen(path) == 20 && strncmp(path, "/dev/bus/usb/", 13) == 0 && strspn(path + 13, "0123456789") == 3 &&
+                       path[16] == '/' && strspn(path + 17, "0123456789") == 3;
+        json_object *list = video ? videos : usb_node ? usb : NULL;
+        int seen = 0;
+        for (size_t k = 0; list != NULL && json_object_is_type(list, json_type_array) && k < json_object_array_length(list); k++) {
+            seen |= strcmp(json_object_get_string(json_object_array_get_idx(list, k)), path) == 0;
+        }
+        if (video && !seen) {
+            PROBLEM("Video device no longer accessible: %s", path);
+        } else if (usb_node && !seen) {
+            PROBLEM("USB device no longer accessible: %s", path);
+        } else if (!video && !usb_node && (strncmp(path, "/dev/video", 10) == 0 || strncmp(path, "/dev/bus/usb", 12) == 0)) {
+            PROBLEM("Device is not an observed camera or USB node: %s", path);
+        }
+    }
+    const char *needed[4];
+    size_t need = 0;
+    if (s->audio) {
+        needed[need++] = "PIPEWIRE_SOCKET";
+    }
+    if (s->gpu == 1 || s->gpu == 3) {
+        needed[need++] = "DRI_RENDER_NODE";
+    }
+    if (s->gpu == 2 || s->gpu == 3) {
+        needed[need++] = "NVIDIA_CDI";
+        needed[need++] = "NVIDIA_DEVICE_NODES";
+    }
+    for (size_t i = 0; i < need; i++) {
+        const char *status = NULL, *detail = NULL;
+        for (size_t k = 0; evidence != NULL && json_object_is_type(evidence, json_type_array) && k < json_object_array_length(evidence); k++) {
+            json_object *e = json_object_array_get_idx(evidence, k), *c = NULL, *st = NULL, *d = NULL;
+            if (json_object_object_get_ex(e, "capability", &c) && strcmp(json_object_get_string(c), needed[i]) == 0) {
+                json_object_object_get_ex(e, "status", &st);
+                json_object_object_get_ex(e, "detail", &d);
+                status = st ? json_object_get_string(st) : NULL;
+                detail = d ? json_object_get_string(d) : NULL;
+                break;
+            }
+        }
+        if (status == NULL || strcmp(status, "AVAILABLE") != 0) {
+            PROBLEM("%s: %s", needed[i], detail ? detail : "not probed");
+        }
+    }
+    json_object_put(root);
+#undef PROBLEM
+}
+
+#define CREATE_REPLY "dev.droidtop.shared.containers.agent.IntegratedCreateReply."
+
+static int put_reasons(output *out, const char *type, const char *lines)
+{
+    out->used = 0;
+    put(out, "{\"type\":\"%s\",\"reasons\":[", type);
+    int first = 1;
+    for (const char *line = lines; *line;) {
+        size_t n = strcspn(line, "\n");
+        char item[1400];
+        snprintf(item, sizeof item, "%.*s", (int)(n < sizeof item - 1 ? n : sizeof item - 1), line);
+        put_list_item(out, &first, item);
+        line += n + (line[n] == '\n');
+    }
+    put(out, "]}");
+    return out->used;
+}
+
+static int create_failed(output *out, const char *reason)
+{
+    out->used = 0;
+    put(out, "{\"type\":\"" CREATE_REPLY "Failed\",\"reason\":");
+    put_string(out, reason);
+    put(out, "}");
+    return out->used;
+}
+
+/* Enrolls a container the daemon just made or found, after Podman confirms it. Returns NULL or the reason. */
+static const char *enroll_container(const char *id, const char *name, rvd_kind kind, const char *instance,
+                                    const char *unverified, char *reason, size_t size)
+{
+    char why[700];
+    if (verify_workload(kind, instance, why, sizeof why) != NULL) {
+        snprintf(reason, size, "%s", unverified);
+        return reason;
+    }
+    edit_request r;
+    memset(&r, 0, sizeof r);
+    snprintf(r.compartment.id, sizeof r.compartment.id, "%s", id);
+    snprintf(r.compartment.name, sizeof r.compartment.name, "%s", name);
+    r.compartment.kind = kind;
+    snprintf(r.compartment.instance, sizeof r.compartment.instance, "%s", instance);
+    return rvd_inventory_update(getuid(), 1, enroll_edit, &r, reason, size) == 0 ? NULL : reason;
+}
+
+static void remove_container(const char *id)
+{
+    char *argv[] = {"/usr/bin/podman", "--remote=false", "container", "rm", "--force", "--", (char *)id, NULL};
+    char text[4097];
+    size_t used;
+    int code;
+    rvd_run(argv, 120000, text, 4096, &used, &code);
+}
+
+/* A provider's reply as the Kotlin runProvider failures named it. */
+static const char *run_failure(int run, const char *program)
+{
+    static _Thread_local char text[200];
+    if (run == RVD_RUN_TIMED_OUT) {
+        snprintf(text, sizeof text, "%s timed out", program);
+    } else if (run == RVD_RUN_TOO_LONG) {
+        snprintf(text, sizeof text, "%s printed too much", program);
+    } else {
+        snprintf(text, sizeof text, "Could not launch %s", program);
+    }
+    return text;
+}
+
+/* The last line of a provider's output, trimmed. */
+static void last_line(char *text, char *out, size_t size)
+{
+    size_t n = strlen(text);
+    while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == ' ' || text[n - 1] == '\t' || text[n - 1] == '\r')) {
+        text[--n] = '\0';
+    }
+    char *line = strrchr(text, '\n');
+    line = line ? line + 1 : text;
+    while (*line == ' ' || *line == '\t' || *line == '\r') {
+        line++;
+    }
+    snprintf(out, size, "%s", line);
+}
+
+static int integrated_create(const arguments *a, output *out)
+{
+    if (a->argc != 3) {
+        return failed(out, "Usage: rainbow-virtd integrated-create SPEC.json COMPARTMENT_ID");
+    }
+    const char *refusal = editing_user();
+    if (refusal != NULL) {
+        return failed(out, "%s", refusal);
+    }
+    char reason[1400];
+    char *text = read_spec(a->argv[1], reason, sizeof reason);
+    if (text == NULL) {
+        return failed(out, "%s", reason);
+    }
+    integrated_spec *s = calloc(1, sizeof *s);
+    session_facts *f = calloc(1, sizeof *f);
+    podman_args *p = calloc(1, sizeof *p);
+    char *problems = malloc(16384);
+    int length;
+    if (s == NULL || f == NULL || p == NULL || problems == NULL) {
+        length = failed(out, "Could not read the spec");
+        goto done;
+    }
+    if (parse_integrated_spec(text, s, reason, sizeof reason) != 0) {
+        length = failed(out, "%s", reason);
+        goto done;
+    }
+    session(f);
+    create_arguments(s, f, p, problems, 16384);
+    host_problems(s, problems, 16384);
+    if (problems[0] != '\0') {
+        length = put_reasons(out, CREATE_REPLY "Refused", problems);
+        goto done;
+    }
+    char output_text[4097];
+    size_t used = 0;
+    int code = -1;
+    int run = rvd_run(p->argv, 120000, output_text, 4096, &used, &code);
+    if (run != RVD_RUN_OK) {
+        length = create_failed(out, run_failure(run, "/usr/bin/podman"));
+        goto done;
+    }
+    if (code != 0) {
+        length = create_failed(out, "Podman could not create the container. Check the image, its name and your rootless Podman setup.");
+        goto done;
+    }
+    output_text[used] = '\0';
+    char id[200];
+    last_line(output_text, id, sizeof id);
+    if (!valid_hex(id, 64)) {
+        length = create_failed(out, "Podman did not return a container ID");
+        goto done;
+    }
+    if (!rvd_inventory_valid_id(a->argv[2])) {
+        remove_container(id);
+        length = put_reasons(out, CREATE_REPLY "Refused", "Use a lowercase compartment ID of up to 64 characters");
+        goto done;
+    }
+    char why[1200];
+    if (enroll_container(a->argv[2], s->name, RVD_KIND_INTEGRATED_CONTAINER, id, "Could not verify the new container.", why,
+                         sizeof why) != NULL) {
+        remove_container(id);
+        char message[1300];
+        snprintf(message, sizeof message, "%s The new container was removed.", why);
+        length = create_failed(out, message);
+        goto done;
+    }
+    put(out, "{\"type\":\"" CREATE_REPLY "Created\",\"compartmentId\":\"%s\",\"containerId\":\"%s\",\"shares\":", a->argv[2], id);
+    put_declared_shares(out, s);
+    put(out, ",\"notes\":[");
+    if (s->memory_mib >= 0 || s->cpus > 0 || s->pids >= 0) {
+        put(out, "\"Limits bind only if your user cgroup has those controllers delegated; check `info`.\",");
+    }
+    put(out, "\"Isolation: shares the host kernel and what the report lists; no guarantee is claimed.\"]}");
+    length = out->used;
+done:
+    if (s != NULL) {
+        json_object_put(s->root);
+    }
+    free(text);
+    free(s);
+    free(f);
+    free(p);
+    free(problems);
+    return length;
+}
+
+/* systemd expands % in every value, so a literal percent sign is doubled (Kotlin unitValue). */
+static void unit_value(const char *in, char *out, size_t size)
+{
+    size_t used = 0;
+    for (const char *c = in; *c && used + 2 < size; c++) {
+        out[used++] = *c;
+        if (*c == '%') {
+            out[used++] = '%';
+        }
+    }
+    out[used] = '\0';
+}
+
+/* One Exec= argument with systemd quoting and $ doubled (Kotlin execArgument). */
+static void exec_argument(const char *in, char *out, size_t size)
+{
+    char value[8400], escaped[17000];
+    unit_value(in, value, sizeof value);
+    size_t used = 0;
+    int quote = value[0] == '\0';
+    for (const char *c = value; *c && used + 3 < sizeof escaped; c++) {
+        if (*c == '\\' || *c == '"') {
+            escaped[used++] = '\\';
+            escaped[used++] = *c;
+        } else if (*c == '$') {
+            escaped[used++] = '$';
+            escaped[used++] = '$';
+        } else {
+            escaped[used++] = *c;
+        }
+        quote |= *c == ' ' || *c == '\t' || *c == '\'' || *c == '"' || *c == ';';
+    }
+    escaped[used] = '\0';
+    if (quote) {
+        snprintf(out, size, "\"%s\"", escaped);
+    } else {
+        snprintf(out, size, "%s", escaped);
+    }
+}
+
+typedef struct {
+    char *text;
+    size_t used, capacity;
+} text_buffer;
+
+static void append(text_buffer *b, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(b->text + b->used, b->capacity - b->used, format, args);
+    va_end(args);
+    if (n > 0) {
+        b->used = b->used + (size_t)n < b->capacity ? b->used + (size_t)n : b->capacity - 1;
+    }
+}
+
+/* Kotlin renderQuadletContainer. */
+static void render_quadlet(const integrated_spec *s, const session_facts *f, text_buffer *b, char *problems, size_t size)
+{
+    char v1[8400], v2[8400];
+    problems[0] = '\0';
+    append(b, "# Written by rainbow-virtd. Edit the spec and generate again rather than changing this by hand.\n[Unit]\n");
+    unit_value(s->name, v1, sizeof v1);
+    append(b, "Description=Mytop integrated container %s\n\n[Container]\n", v1);
+    append(b, "ContainerName=%s\n", s->name);
+    unit_value(s->image, v1, sizeof v1);
+    append(b, "Image=%s\nPull=%s\nUserNS=keep-id\nLabel=io.mytop.kind=integrated\nNoNewPrivileges=true\n", v1,
+           s->pull_missing ? "missing" : "never");
+    if (s->network == 1) {
+        append(b, "Network=host\n");
+    } else if (s->network == 2) {
+        append(b, "Network=none\n");
+    }
+    if (s->home != 0) {
+        unit_value(f->home, v1, sizeof v1);
+        append(b, "Volume=%s:%s%s\n", v1, v1, s->home == 1 ? ":ro" : "");
+    }
+    for (size_t i = 0; i < s->folder_count; i++) {
+        unit_value(s->folders[i].host, v1, sizeof v1);
+        unit_value(s->folders[i].container, v2, sizeof v2);
+        append(b, "Volume=%s:%s%s\n", v1, v2, s->folders[i].read_only ? ":ro" : "");
+    }
+    if (s->display) {
+        if (!wayland_name(f->wayland)) {
+            snprintf(problems, size, "display: no Wayland socket name (WAYLAND_DISPLAY) is available in this session");
+        } else {
+            append(b, "Volume=%s/%s:%s/%s\nVolume=/tmp/.X11-unix:/tmp/.X11-unix\nEnvironment=WAYLAND_DISPLAY=%s\n"
+                      "Environment=XDG_RUNTIME_DIR=%s\n",
+                   f->runtime, f->wayland, f->runtime, f->wayland, f->wayland, f->runtime);
+        }
+    }
+    if (s->audio) {
+        append(b, "Volume=%s/pipewire-0:%s/pipewire-0\n", f->runtime, f->runtime);
+        if (!s->display) {
+            append(b, "Environment=XDG_RUNTIME_DIR=%s\n", f->runtime);
+        }
+    }
+    if (s->gpu == 1 || s->gpu == 3) {
+        append(b, "AddDevice=/dev/dri\n");
+    }
+    if (s->gpu == 2 || s->gpu == 3) {
+        append(b, "AddDevice=nvidia.com/gpu=all\n");
+    }
+    for (size_t i = 0; i < s->device_count; i++) {
+        append(b, "AddDevice=%s\n", s->devices[i]);
+    }
+    if (s->memory_mib >= 0) {
+        append(b, "PodmanArgs=--memory %lldm\n", s->memory_mib);
+    }
+    if (s->cpus > 0) {
+        char cpus[40];
+        java_double(s->cpus, cpus, sizeof cpus);
+        append(b, "PodmanArgs=--cpus %s\n", cpus);
+    }
+    if (s->pids >= 0) {
+        append(b, "PidsLimit=%lld\n", s->pids);
+    }
+    append(b, "Exec=");
+    for (size_t i = 0; i < s->command_count; i++) {
+        char quoted[17100];
+        exec_argument(s->command[i], quoted, sizeof quoted);
+        append(b, "%s%s", i ? " " : "", quoted);
+    }
+    append(b, "\n\n[Service]\nRestart=on-failure\nTimeoutStartSec=300\n\n[Install]\nWantedBy=default.target\n");
+}
+
+#define QUADLET_REPLY "dev.droidtop.shared.containers.agent.QuadletReply."
+
+/* Creates `path` with its missing parents (owner-only), failing when it exists. Returns 0, or -1 with errno. */
+static int create_new_file(const char *path, const char *content)
+{
+    char dir[4200];
+    snprintf(dir, sizeof dir, "%s", path);
+    for (char *slash = strchr(dir + 1, '/'); slash != NULL; slash = strchr(slash + 1, '/')) {
+        *slash = '\0';
+        if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+            return -1;
+        }
+        *slash = '/';
+    }
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (fd < 0) {
+        return -1;
+    }
+    size_t length = strlen(content), written = 0;
+    while (written < length) {
+        ssize_t n = write(fd, content + written, length - written);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            int saved = errno;
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+        written += (size_t)n;
+    }
+    return close(fd);
+}
+
+static int integrated_quadlet(const arguments *a, output *out)
+{
+    if (!(a->argc == 2 || (a->argc == 3 && strcmp(a->argv[2], "--install") == 0))) {
+        return failed(out, "Usage: rainbow-virtd integrated-quadlet SPEC.json [--install]");
+    }
+    const char *refusal = editing_user();
+    if (refusal != NULL) {
+        return failed(out, "%s", refusal);
+    }
+    char reason[1400];
+    char *text = read_spec(a->argv[1], reason, sizeof reason);
+    if (text == NULL) {
+        return failed(out, "%s", reason);
+    }
+    integrated_spec *s = calloc(1, sizeof *s);
+    session_facts *f = calloc(1, sizeof *f);
+    char *problems = malloc(16384);
+    text_buffer unit = {calloc(1, 1 << 20), 0, 1 << 20};
+    int length;
+    if (s == NULL || f == NULL || problems == NULL || unit.text == NULL) {
+        length = failed(out, "Could not read the spec");
+        goto done;
+    }
+    if (parse_integrated_spec(text, s, reason, sizeof reason) != 0) {
+        length = failed(out, "%s", reason);
+        goto done;
+    }
+    session(f);
+    render_quadlet(s, f, &unit, problems, 16384);
+    host_problems(s, problems, 16384);
+    if (problems[0] != '\0') {
+        length = put_reasons(out, QUADLET_REPLY "Refused", problems);
+        goto done;
+    }
+    if (a->argc == 2) {
+        put(out, "{\"type\":\"" QUADLET_REPLY "Rendered\",\"unit\":");
+        put_string(out, unit.text);
+        put(out, "}");
+        length = out->used;
+        goto done;
+    }
+    const char *config = getenv("XDG_CONFIG_HOME");
+    char target[4400];
+    if (config != NULL && config[0] == '/') {
+        snprintf(target, sizeof target, "%.4000s/containers/systemd/%s.container", config, s->name);
+    } else {
+        snprintf(target, sizeof target, "%.4000s/.config/containers/systemd/%s.container", f->home, s->name);
+    }
+    char problem[4700];
+    FILE *existing = fopen(target, "re");
+    if (existing != NULL) {
+        char *old = malloc(unit.used + 2);
+        size_t got = old ? fread(old, 1, unit.used + 1, existing) : 0;
+        fclose(existing);
+        int same = old != NULL && got == unit.used && memcmp(old, unit.text, unit.used) == 0;
+        free(old);
+        if (!same) {
+            snprintf(problem, sizeof problem, "%s already exists with different content; it was not changed", target);
+            length = put_reasons(out, QUADLET_REPLY "Refused", problem);
+            goto done;
+        }
+    } else if (create_new_file(target, unit.text) != 0) {
+        snprintf(problem, sizeof problem, "Could not write %s: %s", target, strerror(errno));
+        length = put_reasons(out, QUADLET_REPLY "Refused", problem);
+        goto done;
+    }
+    char *reload[] = {"/usr/bin/systemctl", "--user", "daemon-reload", NULL};
+    char ignored[4097];
+    size_t used = 0;
+    int code = -1;
+    int run = rvd_run(reload, 20000, ignored, 4096, &used, &code);
+    if (run != RVD_RUN_OK) {
+        snprintf(problem, sizeof problem, "The unit was written but systemd could not be reloaded: %s",
+                 run_failure(run, "/usr/bin/systemctl"));
+        length = put_reasons(out, QUADLET_REPLY "Refused", problem);
+        goto done;
+    }
+    if (code != 0) {
+        length = put_reasons(out, QUADLET_REPLY "Refused", "The unit was written but `systemctl --user daemon-reload` failed");
+        goto done;
+    }
+    put(out, "{\"type\":\"" QUADLET_REPLY "Installed\",\"unitPath\":");
+    put_string(out, target);
+    put(out, ",\"startCommand\":\"systemctl --user start %s.service\",\"adoptCommand\":\"rainbow-virtd integrated-adopt %s COMPARTMENT_ID\"}",
+        s->name, s->name);
+    length = out->used;
+done:
+    if (s != NULL) {
+        json_object_put(s->root);
+    }
+    free(text);
+    free(s);
+    free(f);
+    free(problems);
+    free(unit.text);
+    return length;
+}
+
+static int integrated_adopt(const arguments *a, output *out)
+{
+    if (a->argc != 3) {
+        return failed(out, "Usage: rainbow-virtd integrated-adopt NAME COMPARTMENT_ID");
+    }
+    const char *refusal = editing_user();
+    if (refusal != NULL) {
+        return failed(out, "%s", refusal);
+    }
+    const char *name = a->argv[1];
+    if (!valid_box_name(name)) {
+        return failed(out, "Use a container name of letters, digits, dots, dashes or underscores");
+    }
+    char *argv[] = {"/usr/bin/podman", "--remote=false", "container", "inspect", "--format",
+                    "{{.ID}} {{index .Config.Labels \"io.mytop.kind\"}}", "--", (char *)name, NULL};
+    char text[4097];
+    size_t used = 0;
+    int code = -1;
+    int run = rvd_run(argv, 20000, text, 4096, &used, &code);
+    if (run != RVD_RUN_OK) {
+        return create_failed(out, run_failure(run, "/usr/bin/podman"));
+    }
+    char message[1400];
+    if (code != 0) {
+        snprintf(message, sizeof message, "No container named %s. Start its unit first.", name);
+        return create_failed(out, message);
+    }
+    text[used] = '\0';
+    char *line = text;
+    while (*line == ' ' || *line == '\n' || *line == '\t' || *line == '\r') {
+        line++;
+    }
+    line[strcspn(line, "\n")] = '\0';
+    char *space = strchr(line, ' ');
+    const char *label = "";
+    if (space != NULL) {
+        *space = '\0';
+        label = space + 1;
+    }
+    char trimmed[200];
+    snprintf(trimmed, sizeof trimmed, "%s", label);
+    size_t n = strlen(trimmed);
+    while (n > 0 && (trimmed[n - 1] == ' ' || trimmed[n - 1] == '\r' || trimmed[n - 1] == '\t')) {
+        trimmed[--n] = '\0';
+    }
+    if (!valid_hex(line, 64)) {
+        return create_failed(out, "Podman returned an unexpected reply");
+    }
+    if (strcmp(trimmed, "integrated") != 0) {
+        snprintf(message, sizeof message, "%s is not an integrated container made by Mytop; it was not enrolled", name);
+        return put_reasons(out, CREATE_REPLY "Refused", message);
+    }
+    if (!rvd_inventory_valid_id(a->argv[2])) {
+        return put_reasons(out, CREATE_REPLY "Refused", "Use a lowercase compartment ID of up to 64 characters");
+    }
+    char why[1200];
+    if (enroll_container(a->argv[2], name, RVD_KIND_INTEGRATED_CONTAINER, line, "Could not verify the container.", why,
+                         sizeof why) != NULL) {
+        return create_failed(out, why);
+    }
+    put(out, "{\"type\":\"" CREATE_REPLY "Created\",\"compartmentId\":\"%s\",\"containerId\":\"%s\",\"shares\":[],\"notes\":["
+             "\"Adopted a container started by systemd. Read its isolation details for what it shares; none is claimed.\"]}",
+        a->argv[2], line);
+    return out->used;
+}
+
 /* ----- the table ----- */
 
 typedef int (*verb_handler)(const arguments *, output *);
@@ -979,6 +2292,10 @@ static const struct {
     {"check-inventory", check_inventory},
     {"discover", discover},
     {"container-delete", container_delete},
+    {"image-trust", image_trust_verb},
+    {"integrated-create", integrated_create},
+    {"integrated-quadlet", integrated_quadlet},
+    {"integrated-adopt", integrated_adopt},
 };
 
 static verb_handler find_verb(const char *command)
