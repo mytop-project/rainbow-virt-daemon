@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+
 #include "rvd_jobs.h"
 
 #include "rvd_events.h"
