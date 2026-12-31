@@ -22,6 +22,9 @@ int rvd_compat_answers(const char *command);
  * could to the Kotlin daemon. Requests that change a workload, and names Kotlin did not know, return 0. */
 int rvd_compat_read_only(const char *command);
 
+/* Adds an OPERATION_FAILED event to the desktop journal, as the Kotlin daemon did when a lifecycle verb failed. */
+void rvd_compat_record_failure(const char *id, const char *name, const char *message);
+
 /* The Kotlin replies to a line it could not use: an unknown command, and a malformed `@proto=` declaration. */
 #define RVD_COMPAT_LEGACY "{\"type\":\"invalid\",\"reason\":\"Expected start, inspect, or stop\"}"
 #define RVD_COMPAT_MALFORMED "{\"type\":\"invalid\",\"reason\":\"Malformed client declaration\"}"

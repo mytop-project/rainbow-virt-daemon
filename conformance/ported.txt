@@ -26,3 +26,5 @@ errors/start-no-runtime
 errors/unknown-verb
 errors/execution-on-container
 vm/force-stop-unbound
+inventory/desktop-snapshot-stopped
+inventory/desktop-snapshot-since-bogus
