@@ -148,7 +148,7 @@ int main(void)
     ask(path, "audit 0 5000", buf, sizeof buf);
     check(strstr(buf, "LIMIT from 1 to 1000") != NULL, "a limit out of range is refused");
     ask(path, "jobs extra", buf, sizeof buf);
-    check(strstr(buf, "not available") != NULL, "an operation without arguments refuses them");
+    check(strstr(buf, "Expected start, inspect, or stop") != NULL, "an operation without arguments refuses them");
 
     char command[300];
     snprintf(command, sizeof command, "rm -rf '%s'", dir);

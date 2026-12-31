@@ -61,7 +61,7 @@ def framed_checks(path):
         send_frame(peer, 7, b"hello")
         send_frame(peer, 8, b"daemon-capabilities")
         send_frame(peer, 9, b"compartment-start abc")
-        send_frame(peer, 10, b"compartments")
+        send_frame(peer, 10, b"compartment-statuses")
         send_frame(peer, 11, "hello\u00e9".encode())
         send_frame(peer, 12, b"hello\nshell")
         send_frame(peer, 13, b"\xc0\xaf")

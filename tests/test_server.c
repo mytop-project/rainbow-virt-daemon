@@ -69,7 +69,7 @@ int main(void)
 
     pid_t child = fork();
     if (child == 0) {
-        _exit(rvd_serve(path, 10) == 0 ? 0 : 1);
+        _exit(rvd_serve(path, 11) == 0 ? 0 : 1);
     }
     struct stat info;
     for (int waited = 0; waited < 250 && stat(path, &info) != 0; waited++) {
@@ -87,7 +87,8 @@ int main(void)
     expect(path, "daemon-capabilities", kinds);
     expect(path, "@proto=2 daemon-capabilities", kinds);
     expect(path, "@proto=9 daemon-capabilities", "{\"type\":\"invalid\",\"reason\":\"Malformed client declaration\"}");
-    expect(path, "compartments", "{\"error\":\"This command is not available in the native runtime yet.\"}");
+    expect(path, "compartments", "[]");
+    expect(path, "compartment-statuses", "{\"error\":\"This command is not available in the native runtime yet.\"}");
 
     expect(path, "compartment-start abc", "{\"error\":\"This caller is not allowed to do that.\"}");
 

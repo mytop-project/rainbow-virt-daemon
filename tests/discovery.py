@@ -61,7 +61,7 @@ def check(path):
         ("hello\0shell", "INVALID_REQUEST"),
         ("hello shell", "PERMISSION_DENIED"), ("compartment-start abc", "PERMISSION_DENIED"),
         ("x" * 224, "PERMISSION_DENIED"),
-        ("compartments", "UNSUPPORTED_OPERATION"),
+        ("compartment-statuses", "UNSUPPORTED_OPERATION"),
     ]:
         assert exchange(path, command) == {"error": codes[code]}
     # As the Kotlin daemon did: a malformed declaration gets its refusal, and an oversized line no reply at all.
