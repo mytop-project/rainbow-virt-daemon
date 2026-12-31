@@ -496,7 +496,7 @@ static int compartment_lifecycle(const char *command, int protocol, output *out)
         return out->used;
     }
     if (strcmp(verb, "inspect") != 0 && n < 2) {
-        char reason[96];
+        char reason[128];
         snprintf(reason, sizeof reason, "%s requires the expected runtime ID", verb);
         lifecycle_invalid(out, reason);
         return out->used;
