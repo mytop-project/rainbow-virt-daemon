@@ -74,7 +74,12 @@ jobs:
           printf 'shell %s /user.slice/user-%s.slice/user@%s.service/rvd-conformance.slice/\n' "$python3" "$uid" "$uid" > trust.conf
           sudo install -D -o root -g root -m 0644 trust.conf /etc/rainbow-virt-daemon/trust.conf
           sock="$XDG_RUNTIME_DIR/rainbow-virtd/agent.sock"
-          MYTOP_COMPARTMENTS_FILE="$RUNNER_TEMP/inventory/compartments.json" build/rainbow-virt-daemon --listen "$sock" \
+          # A daemon running as the user cannot read the program of a caller that is not dumpable: the kernel allows
+          # that only with CAP_SYS_PTRACE. Until the identity check runs with privilege (decision pending on tracker
+          # #1037), this test copy gets the capability so the trust path itself is exercised. No package does this.
+          cp build/rainbow-virt-daemon "$RUNNER_TEMP/rainbow-virt-daemon"
+          sudo setcap cap_sys_ptrace+ep "$RUNNER_TEMP/rainbow-virt-daemon"
+          MYTOP_COMPARTMENTS_FILE="$RUNNER_TEMP/inventory/compartments.json" "$RUNNER_TEMP/rainbow-virt-daemon" --listen "$sock" \
             --trust /etc/rainbow-virt-daemon/trust.conf --audit "$RUNNER_TEMP/audit.log" 2> out/daemon.log &
           for _ in $(seq 100); do test -S "$sock" && break; sleep 0.1; done
           status=0
