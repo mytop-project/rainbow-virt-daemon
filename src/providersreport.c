@@ -333,11 +333,14 @@ static int config_manager(const char *path, char *value, size_t size)
     return found;
 }
 
-typedef struct {
-    char manager[256];  /* "" for none */
-    char source[512];
-    int rootless;
-} distrobox_engine;
+typedef rvd_distrobox_engine distrobox_engine;
+
+static void find_engine(distrobox_engine *e);
+
+void rvd_find_distrobox_engine(rvd_distrobox_engine *engine)
+{
+    find_engine(engine);
+}
 
 static void find_engine(distrobox_engine *e)
 {

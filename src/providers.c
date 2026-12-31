@@ -127,6 +127,41 @@ int rvd_run(char *const argv[], int timeout_ms, char *out, size_t capacity, size
     return result;
 }
 
+int rvd_run_quietly(char *const argv[], int timeout_ms, int *exit_code)
+{
+    *exit_code = -1;
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    char **env = provider_environment();
+    pid_t pid;
+    int spawned = env != NULL ? posix_spawn(&pid, argv[0], &actions, NULL, argv, env) : ENOMEM;
+    posix_spawn_file_actions_destroy(&actions);
+    free(env);
+    if (spawned != 0) {
+        return RVD_RUN_NOT_STARTED;
+    }
+    long long deadline = now_ms() + timeout_ms;
+    int status;
+    for (;;) {
+        pid_t done = waitpid(pid, &status, WNOHANG);
+        if (done == pid) {
+            break;
+        }
+        if (now_ms() >= deadline) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            return RVD_RUN_TIMED_OUT;
+        }
+        struct timespec tick = {0, 50 * 1000 * 1000};
+        nanosleep(&tick, NULL);
+    }
+    *exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    return RVD_RUN_OK;
+}
+
 /* [a-z][a-z-]{0,31} */
 int rvd_state_name(const char *text, size_t length)
 {

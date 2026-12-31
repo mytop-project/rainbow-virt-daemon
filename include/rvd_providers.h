@@ -16,6 +16,9 @@
  * after `timeout_ms`, killing it. Returns RVD_RUN_OK with *exit_code set, or one of the failures. */
 int rvd_run(char *const argv[], int timeout_ms, char *out, size_t capacity, size_t *length, int *exit_code);
 
+/* Runs a long command whose output nobody reads (stdout and stderr to /dev/null), bounded only by time. */
+int rvd_run_quietly(char *const argv[], int timeout_ms, int *exit_code);
+
 /* A provider state name: [a-z][a-z-]{0,31}. */
 int rvd_state_name(const char *text, size_t length);
 

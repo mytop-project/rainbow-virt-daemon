@@ -2084,7 +2084,11 @@ static void render_quadlet(const integrated_spec *s, const session_facts *f, tex
 /* Creates `path` with its missing parents (owner-only), failing when it exists. Returns 0, or -1 with errno. */
 static int create_new_file(const char *path, const char *content)
 {
-    char dir[4200];
+    char dir[4500];
+    if (strlen(path) >= sizeof dir) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
     snprintf(dir, sizeof dir, "%s", path);
     for (char *slash = strchr(dir + 1, '/'); slash != NULL; slash = strchr(slash + 1, '/')) {
         *slash = '\0';
@@ -2278,6 +2282,197 @@ static int integrated_adopt(const arguments *a, output *out)
     return out->used;
 }
 
+/* ----- distrobox-create (Kotlin DistroboxProvisioner) ----- */
+
+static void remove_box(const char *tool, const char *name)
+{
+    char *argv[] = {(char *)tool, "rm", "--force", "--yes", (char *)name, NULL};
+    int code;
+    rvd_run_quietly(argv, 120000, &code);
+}
+
+/* The full ID Podman gives for a container name, or "" (the last line of `inspect --format {{.Id}}`). */
+static int podman_id_of(const char *name, char *id, size_t size, int *ran)
+{
+    char *argv[] = {"/usr/bin/podman", "--remote=false", "container", "inspect", "--format", "{{.Id}}", "--", (char *)name, NULL};
+    char text[4097];
+    size_t used = 0;
+    int code = -1;
+    int run = rvd_run(argv, 30000, text, 4096, &used, &code);
+    *ran = run;
+    id[0] = '\0';
+    if (run != RVD_RUN_OK) {
+        return -1;
+    }
+    if (code != 0) {
+        return 1;
+    }
+    text[used] = '\0';
+    last_line(text, id, size);
+    return 0;
+}
+
+static int distrobox_create(const arguments *a, output *out)
+{
+    if (a->argc != 3) {
+        return failed(out, "Usage: rainbow-virtd distrobox-create SPEC.json COMPARTMENT_ID");
+    }
+    const char *refusal = editing_user();
+    if (refusal != NULL) {
+        return failed(out, "%s", refusal);
+    }
+    char reason[1400];
+    char *text = read_spec(a->argv[1], reason, sizeof reason);
+    if (text == NULL) {
+        return failed(out, "%s", reason);
+    }
+    int length;
+    json_object *root = json_tokener_parse(text);
+    free(text);
+    json_object *name_v = NULL, *image_v = NULL, *home_v = NULL, *accept_v = NULL;
+    if (root == NULL || !json_object_is_type(root, json_type_object)) {
+        json_object_put(root);
+        return failed(out, "The spec is not a JSON object");
+    }
+    json_object_object_foreach(root, key, value)
+    {
+        if (strcmp(key, "name") != 0 && strcmp(key, "image") != 0 && strcmp(key, "home") != 0 &&
+            strcmp(key, "acceptUnverifiedImage") != 0) {
+            length = failed(out, "The spec has an unknown field: %.200s", key);
+            json_object_put(root);
+            return length;
+        }
+        (void)value;
+    }
+    if (!json_object_object_get_ex(root, "name", &name_v) || !json_object_is_type(name_v, json_type_string) ||
+        !json_object_object_get_ex(root, "image", &image_v) || !json_object_is_type(image_v, json_type_string) ||
+        (json_object_object_get_ex(root, "home", &home_v) && !json_object_is_type(home_v, json_type_null) &&
+         !json_object_is_type(home_v, json_type_string)) ||
+        (json_object_object_get_ex(root, "acceptUnverifiedImage", &accept_v) && !json_object_is_type(accept_v, json_type_boolean))) {
+        json_object_put(root);
+        return failed(out, "The spec needs a box name and an image");
+    }
+    char name[65], image[256], home[4097] = "";
+    const char *name_text = json_object_get_string(name_v), *image_text_v = json_object_get_string(image_v);
+    const char *home_text = home_v && json_object_is_type(home_v, json_type_string) ? json_object_get_string(home_v) : NULL;
+    int accept = accept_v != NULL && json_object_get_boolean(accept_v);
+    if (!valid_box_name(name_text)) {
+        json_object_put(root);
+        return failed(out, "Use a box name of 1 to 64 letters, digits, dots, dashes or underscores, starting with a letter or digit");
+    }
+    if (!image_text(image_text_v)) {
+        json_object_put(root);
+        return failed(out, "Use a plain image reference");
+    }
+    if (home_text != NULL) {
+        size_t n = strlen(home_text);
+        char joined[4200];
+        snprintf(joined, sizeof joined, "%.4096s/", home_text);
+        if (home_text[0] != '/' || n > 4096 || !control_free(home_text) || strstr(joined, "/../") != NULL ||
+            (n >= 3 && strcmp(home_text + n - 3, "/..") == 0)) {
+            json_object_put(root);
+            return failed(out, "A separate home folder must be an absolute path without control characters or .. segments");
+        }
+        snprintf(home, sizeof home, "%s", home_text);
+    }
+    snprintf(name, sizeof name, "%s", name_text);
+    snprintf(image, sizeof image, "%s", image_text_v);
+    json_object_put(root);
+
+    char tool[4200];
+    int have_tool = rvd_find_distrobox(tool, sizeof tool) != NULL;
+    rvd_distrobox_engine engine;
+    rvd_find_distrobox_engine(&engine);
+    char problems[4096] = "";
+    size_t used = 0;
+    if (!have_tool) {
+        used += (size_t)snprintf(problems, sizeof problems, "Distrobox is not installed.");
+    } else if (strcmp(engine.manager, "podman") != 0 || !engine.rootless) {
+        used += (size_t)snprintf(problems, sizeof problems,
+                                 "Distrobox uses %.200s here (%.600s). This service manages rootless Podman only.",
+                                 engine.manager[0] ? engine.manager : "no container engine", engine.source);
+    }
+    char *policy = read_policy();
+    image_trust t;
+    evaluate_trust(image, policy, &t);
+    free(policy);
+    if (!may_fetch(&t, accept) && used < sizeof problems) {
+        snprintf(problems + used, sizeof problems - used,
+                 "%sImage %s: %.900s. Set acceptUnverifiedImage to fetch it anyway, or pull a signed image first.",
+                 used ? "\n" : "", image, t.detail);
+    }
+    if (problems[0] != '\0') {
+        return put_reasons(out, CREATE_REPLY "Refused", problems);
+    }
+    char id[200], message[1400];
+    int ran;
+    int existing = podman_id_of(name, id, sizeof id, &ran);
+    if (existing < 0) {
+        return create_failed(out, run_failure(ran, "/usr/bin/podman"));
+    }
+    if (existing == 0) {
+        snprintf(message, sizeof message, "A container named %s already exists. Choose another name.", name);
+        return put_reasons(out, CREATE_REPLY "Refused", message);
+    }
+    char *create[12] = {tool, "create", "--yes", "--no-entry", "--name", name, "--image", image};
+    int argc = 8;
+    if (home[0] != '\0') {
+        create[argc++] = "--home";
+        create[argc++] = home;
+    }
+    create[argc] = NULL;
+    int code = -1;
+    int run = rvd_run_quietly(create, 15 * 60 * 1000, &code);
+    if (run != RVD_RUN_OK) {
+        remove_box(tool, name);
+        if (run == RVD_RUN_TIMED_OUT) {
+            snprintf(message, sizeof message, "%.1000s did not finish in time. Anything it had made was removed.", tool);
+        } else {
+            snprintf(message, sizeof message, "Could not launch %.1000s. Anything it had made was removed.", tool);
+        }
+        return create_failed(out, message);
+    }
+    if (code != 0) {
+        snprintf(message, sizeof message, "Distrobox could not create %s. Check the image name and your network, then try again.", name);
+        return create_failed(out, message);
+    }
+    rvd_box_facts box;
+    if (podman_id_of(name, id, sizeof id, &ran) != 0 || !valid_hex(id, 64) || rvd_inspect_box(id, &box) != 0 || !box.distrobox) {
+        remove_box(tool, name);
+        return create_failed(out, "Distrobox reported success but the box could not be found in Podman. It was removed.");
+    }
+    if (!rvd_inventory_valid_id(a->argv[2])) {
+        remove_box(tool, name);
+        return put_reasons(out, CREATE_REPLY "Refused", "Use a lowercase compartment ID of up to 64 characters");
+    }
+    edit_request r;
+    memset(&r, 0, sizeof r);
+    snprintf(r.compartment.id, sizeof r.compartment.id, "%s", a->argv[2]);
+    snprintf(r.compartment.name, sizeof r.compartment.name, "%s", name);
+    r.compartment.kind = RVD_KIND_INTEGRATED_CONTAINER;
+    snprintf(r.compartment.instance, sizeof r.compartment.instance, "%s", id);
+    char why[1200];
+    if (rvd_inventory_update(getuid(), 1, enroll_edit, &r, why, sizeof why) != 0) {
+        remove_box(tool, name);
+        snprintf(message, sizeof message, "%s The new box was removed.", why);
+        return create_failed(out, message);
+    }
+    put(out, "{\"type\":\"" CREATE_REPLY "Created\",\"compartmentId\":\"%s\",\"containerId\":\"%s\",\"shares\":[", a->argv[2], id);
+    put(out, "\"SHARED_HOST_KERNEL\",%s\"HOST_FILESYSTEM_PASSTHROUGH\",\"SHARED_USER_RUNTIME_DIR\",\"SHARED_DISPLAY_SOCKET\","
+             "\"SHARED_AUDIO_SOCKET\",\"HOST_DEVICE_NODES\",\"HOST_NAMESPACES\",\"RELAXED_CONFINEMENT\"],\"notes\":[",
+        home[0] ? "" : "\"SHARED_HOME_DIRECTORY\",");
+    if (home[0]) {
+        char note[4300];
+        snprintf(note, sizeof note, "It has its own home folder at %s; the rest of the host is still shared.", home);
+        put_string(out, note);
+    } else {
+        put(out, "\"It shares your home folder, so programs in it can read and change your files.\"");
+    }
+    put(out, ",\"Distrobox shares the host's network, processes, devices and root folder (at /run/host). It is not a "
+             "boundary like a virtual machine.\"]}");
+    return out->used;
+}
+
 /* ----- the table ----- */
 
 typedef int (*verb_handler)(const arguments *, output *);
@@ -2296,6 +2491,7 @@ static const struct {
     {"integrated-create", integrated_create},
     {"integrated-quadlet", integrated_quadlet},
     {"integrated-adopt", integrated_adopt},
+    {"distrobox-create", distrobox_create},
 };
 
 static verb_handler find_verb(const char *command)

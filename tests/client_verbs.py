@@ -207,6 +207,38 @@ expect("adopting a missing container fails", r == {"type": CREATE + "Failed",
 ask("container-delete", "conf-adopt", "INTEGRATED_CONTAINER", adopted)
 ask("reload-inventory")
 
+# Distrobox boxes, when the runner has Distrobox
+if os.path.exists("/usr/bin/distrobox"):
+    trust = ask("image-trust", IMAGE)["verdict"]
+    spec = stage("dbx.json", {"name": "rvd-dbx", "image": IMAGE})
+    if trust != "SIGNATURE_REQUIRED":
+        r = ask("distrobox-create", spec, "conf-dbx")
+        expect("distrobox-create asks before fetching an unchecked image", r.get("type") == CREATE + "Refused"
+               and "Set acceptUnverifiedImage to fetch it anyway" in " ".join(r.get("reasons", [])), r)
+    r = ask("distrobox-create", stage("dbx.json", {"name": "rvd-dbx", "image": IMAGE, "acceptUnverifiedImage": True}), "conf-dbx")
+    box = r.get("containerId", "")
+    expect("distrobox-create makes and enrols a box", r.get("type") == CREATE + "Created"
+           and "SHARED_HOME_DIRECTORY" in r.get("shares", []) and "RELAXED_CONFINEMENT" in r.get("shares", [])
+           and entries().get("conf-dbx", {}).get("runtime") == {"backend": "INTEGRATED_CONTAINER", "instanceId": box}, r)
+    r = ask("distrobox-create", spec, "conf-dbx2")
+    expect("distrobox-create refuses a used name", r == {"type": CREATE + "Refused",
+           "reasons": ["A container named rvd-dbx already exists. Choose another name."]}, r)
+    ask("reload-inventory")
+    r = ask("@proto=2 compartment-distrobox conf-dbx %s check" % box)
+    expect("compartment-distrobox check confirms the box", r == {"type": "completed", "operation": "check"}, r)
+    r = ask("@proto=2 compartment-distrobox conf-dbx %s upgrade" % box)
+    expect("compartment-distrobox upgrade hands over the command",
+           r == {"type": "command", "argv": ["/usr/bin/distrobox", "upgrade", "rvd-dbx"], "via": "distrobox"}, r)
+    r = ask("@proto=2 compartment-distrobox conf-dbx %s export-app" % box)
+    expect("export-app needs a desktop file", r.get("type") == "unavailable"
+           and r.get("reason", "").startswith("Choose a supported Distrobox operation"), r)
+    r = ask("container-delete", "conf-dbx", "INTEGRATED_CONTAINER", box)
+    expect("a box is deleted through Distrobox", r.get("type") == DELETE + "Deleted"
+           and r.get("notes", [None, None])[1] == "Distrobox also removed the apps and programs rvd-dbx had added to your menu.", r)
+    ask("reload-inventory")
+else:
+    print("skip Distrobox checks: not installed")
+
 if failures:
     print("%d failed: %s" % (len(failures), ", ".join(failures)))
     sys.exit(1)

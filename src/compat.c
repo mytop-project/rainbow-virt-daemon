@@ -1451,6 +1451,268 @@ static int enter(const char *command, int protocol, output *out)
 }
 
 /* compartment-distrobox: the refusals; the operations are J4d. */
+/* ----- Distrobox operations (Kotlin DistroboxOperations.kt) ----- */
+
+/* Only strict literal guest desktop paths: Distrobox's own name search is fuzzy. */
+static int desktop_path(const char *path)
+{
+    size_t n = strlen(path);
+    if (n > 4096 || n < 9 || path[0] != '/' || strcmp(path + n - 8, ".desktop") != 0 ||
+        strspn(path, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./-") != n) {
+        return 0;
+    }
+    for (const char *p = path; *p;) {
+        size_t len = strcspn(p, "/");
+        if ((len == 1 && p[0] == '.') || (len == 2 && p[0] == '.' && p[1] == '.')) {
+            return 0;
+        }
+        p += len + (p[len] == '/');
+    }
+    return 1;
+}
+
+static int box_name_ok(const char *name)
+{
+    size_t n = strlen(name);
+    return n >= 1 && n <= 64 && ((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z') ||
+                                 (name[0] >= '0' && name[0] <= '9')) &&
+           strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") == n;
+}
+
+static void trim_text(char *text)
+{
+    char *start = text;
+    while (*start == ' ' || *start == '\n' || *start == '\t' || *start == '\r') {
+        start++;
+    }
+    size_t n = strlen(start);
+    while (n > 0 && (start[n - 1] == ' ' || start[n - 1] == '\n' || start[n - 1] == '\t' || start[n - 1] == '\r')) {
+        n--;
+    }
+    memmove(text, start, n);
+    text[n] = '\0';
+}
+
+/* The box named in a generated launcher's Exec line: `distrobox-enter ... -n NAME` (Kotlin's owner pattern). */
+static int launcher_owner(const char *exec, char *owner, size_t size)
+{
+    char *tokens[256];
+    size_t count = 0;
+    char copy[4096];
+    snprintf(copy, sizeof copy, "%s", exec);
+    for (char *t = strtok(copy, " \t\r"); t != NULL && count < 256; t = strtok(NULL, " \t\r")) {
+        tokens[count++] = t;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const char *base = strrchr(tokens[i], '/');
+        if (strcmp(base ? base + 1 : tokens[i], "distrobox-enter") != 0) {
+            continue;
+        }
+        for (size_t k = i + 1; k + 1 < count; k++) {
+            if ((strcmp(tokens[k], "-n") == 0 || strcmp(tokens[k], "--name") == 0) && tokens[k + 1][0] != '\0' &&
+                strspn(tokens[k + 1], "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") == strlen(tokens[k + 1])) {
+                snprintf(owner, size, "%s", tokens[k + 1]);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void put_exported_apps(output *out, char *listing, const char *name)
+{
+    const char *home_env = getenv("HOME");
+    char home[4097] = "";
+    if (home_env != NULL) {
+        snprintf(home, sizeof home, "%s", home_env);
+        size_t n = strlen(home);
+        while (n > 0 && home[n - 1] == '/') {
+            home[--n] = '\0';
+        }
+    }
+    put(out, "{\"type\":\"apps\",\"apps\":[");
+    char seen[64][300];
+    size_t seen_count = 0;
+    int first = 1;
+    for (char *line = listing; home_env != NULL && *line;) {
+        size_t length = strcspn(line, "\n");
+        int last = line[length] == '\0';
+        line[length] = '\0';
+        char *split = NULL;
+        for (char *p = strstr(line, " | "); p != NULL; p = strstr(p + 1, " | ")) {
+            split = p;
+        }
+        if (split != NULL) {
+            char label[1024], file[4400];
+            snprintf(label, sizeof label, "%.*s", (int)(split - line < 1023 ? split - line : 1023), line);
+            snprintf(file, sizeof file, "%.4300s", split + 3);
+            trim_text(label);
+            trim_text(file);
+            const char *base = strrchr(file, '/');
+            base = base ? base + 1 : file;
+            char expected[4400], prefix[80];
+            snprintf(expected, sizeof expected, "/run/host%.4096s/.local/share/applications/%.200s", home, base);
+            snprintf(prefix, sizeof prefix, "%s-", name);
+            size_t base_length = strlen(base), prefix_length = strlen(prefix);
+            int label_ok = label[0] != '\0';
+            for (const unsigned char *q = (const unsigned char *)label; *q; q++) {
+                label_ok &= *q >= 0x20 && *q != 0x7f;
+            }
+            const char *id = base + prefix_length;
+            size_t id_length = base_length > prefix_length ? base_length - prefix_length : 0;
+            int ok = strcmp(file, expected) == 0 && strncmp(file, "/run/host/", 10) == 0 && label_ok &&
+                     strncmp(base, prefix, prefix_length) == 0 && base_length > 8 && strcmp(base + base_length - 8, ".desktop") == 0 &&
+                     id_length > 8 && strspn(id, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") == id_length;
+            if (ok) {
+                /* list-apps filters by substring: the launcher's own Exec line must name this box */
+                FILE *f = fopen(file + 9, "re");
+                char entry[8192];
+                size_t got = f ? fread(entry, 1, sizeof entry - 1, f) : 0;
+                if (f != NULL) {
+                    fclose(f);
+                }
+                entry[got] = '\0';
+                char owner[300] = "";
+                ok = 0;
+                for (char *e = entry; f != NULL && *e;) {
+                    size_t n = strcspn(e, "\n");
+                    if (strncmp(e, "Exec=", 5) == 0) {
+                        char exec[4096];
+                        snprintf(exec, sizeof exec, "%.*s", (int)(n - 5 < sizeof exec - 1 ? n - 5 : sizeof exec - 1), e + 5);
+                        ok = launcher_owner(exec, owner, sizeof owner) && strcmp(owner, name) == 0;
+                        break;
+                    }
+                    e += n + (e[n] == '\n');
+                }
+            }
+            for (size_t k = 0; ok && k < seen_count; k++) {
+                ok = strcmp(seen[k], id) != 0;
+            }
+            if (ok && seen_count < 64) {
+                snprintf(seen[seen_count++], sizeof seen[0], "%.299s", id);
+                put(out, "%s{\"name\":", first ? "" : ",");
+                put_string(out, label);
+                put(out, ",\"desktopId\":");
+                put_string(out, id);
+                put(out, "}");
+                first = 0;
+            }
+        }
+        if (last) {
+            break;
+        }
+        line += length + 1;
+    }
+    put(out, "]}");
+}
+
+static int distrobox_operation(const rvd_compartment *c, const char *operation, const char *app, const char *tool, output *out)
+{
+    int needs_app = strcmp(operation, "export-app") == 0 || strcmp(operation, "unexport-app") == 0;
+    int known = needs_app || strcmp(operation, "check") == 0 || strcmp(operation, "upgrade") == 0 ||
+                strcmp(operation, "list-apps") == 0;
+    if (!known || (needs_app && (app == NULL || !desktop_path(app))) || (!needs_app && app != NULL)) {
+        unavailable_reply(out, "Choose a supported Distrobox operation and, for export or removal, an exact guest desktop file.");
+        return out->used;
+    }
+    rvd_box_facts facts;
+    if (rvd_inspect_box(c->instance, &facts) != 0) {
+        unavailable_reply(out, "Podman cannot find the selected Distrobox. Refresh the compartment list.");
+        return out->used;
+    }
+    if (!facts.distrobox || !box_name_ok(facts.name)) {
+        unavailable_reply(out, "The selected workload is not a Distrobox box.");
+        return out->used;
+    }
+    /* Distrobox works by name: the name must still resolve to the enrolled runtime. */
+    char *identity[] = {"/usr/bin/podman", "--remote=false", "container", "inspect", "--format", "{{.Id}}", "--",
+                        facts.name, NULL};
+    static _Thread_local char text[64 * 1024 + 1];
+    size_t used = 0;
+    int code = -1;
+    if (rvd_run(identity, 20000, text, 64 * 1024, &used, &code) != RVD_RUN_OK) {
+        unavailable_reply(out, "Could not verify the current Distrobox identity.");
+        return out->used;
+    }
+    text[used] = '\0';
+    trim_text(text);
+    if (code != 0 || strcmp(text, c->instance) != 0) {
+        unavailable_reply(out, "The Distrobox name no longer identifies the selected runtime. Refresh the list.");
+        return out->used;
+    }
+    if (strcmp(operation, "check") == 0) {
+        put(out, "{\"type\":\"completed\",\"operation\":\"check\"}");
+        return out->used;
+    }
+    if (strcmp(operation, "unexport-app") == 0) {
+        const char *home = getenv("HOME");
+        if (home == NULL || home[0] != '/') {
+            unavailable_reply(out, "Cannot verify the host applications folder.");
+            return out->used;
+        }
+        char launcher[8400];
+        size_t n = strlen(home);
+        while (n > 1 && home[n - 1] == '/') {
+            n--;
+        }
+        const char *base = strrchr(app, '/');
+        snprintf(launcher, sizeof launcher, "%.*s/.local/share/applications/%s", (int)n, home, base ? base + 1 : app);
+        if (access(launcher, F_OK) == 0) {
+            unavailable_reply(out, "A separate host launcher has the same filename. Distrobox would remove it too.");
+            return out->used;
+        }
+    }
+    if (strcmp(operation, "upgrade") == 0) {
+        put(out, "{\"type\":\"command\",\"argv\":[");
+        put_string(out, tool);
+        put(out, ",\"upgrade\",");
+        put_string(out, facts.name);
+        put(out, "],\"via\":\"distrobox\"}");
+        return out->used;
+    }
+    if (needs_app) {
+        char *test[] = {(char *)tool, "enter", "--no-tty", "--name", facts.name, "--", "test", "-f", (char *)app, NULL};
+        int run = rvd_run(test, 20000, text, 64 * 1024, &used, &code);
+        if (run != RVD_RUN_OK) {
+            unavailable_reply(out, "Could not verify the application's guest desktop file.");
+            return out->used;
+        }
+        if (code != 0) {
+            unavailable_reply(out, "The application's guest desktop file was not found.");
+            return out->used;
+        }
+    }
+    char *argv[12] = {(char *)tool, "enter", "--no-tty", "--name", facts.name, "--", "distrobox-export"};
+    int argc = 7;
+    if (strcmp(operation, "list-apps") == 0) {
+        argv[argc++] = "--list-apps";
+    } else {
+        argv[argc++] = "--app";
+        argv[argc++] = (char *)app;
+        if (strcmp(operation, "unexport-app") == 0) {
+            argv[argc++] = "--delete";
+        }
+    }
+    argv[argc] = NULL;
+    if (rvd_run(argv, 20000, text, 64 * 1024, &used, &code) != RVD_RUN_OK) {
+        unavailable_reply(out, "Distrobox did not confirm the operation. Refresh before retrying.");
+        return out->used;
+    }
+    if (code != 0) {
+        char reason[80];
+        snprintf(reason, sizeof reason, "Distrobox returned exit code %d.", code);
+        unavailable_reply(out, reason);
+        return out->used;
+    }
+    text[used] = '\0';
+    if (strcmp(operation, "list-apps") == 0) {
+        put_exported_apps(out, text, facts.name);
+    } else {
+        put(out, "{\"type\":\"completed\",\"operation\":\"%s\"}", operation);
+    }
+    return out->used;
+}
+
 static int distrobox(const char *command, int protocol, output *out)
 {
     char fields[5][232];
@@ -1469,11 +1731,14 @@ static int distrobox(const char *command, int protocol, output *out)
         return out->used;
     }
     char found[4200];
-    if (c->kind != RVD_KIND_INTEGRATED_CONTAINER || rvd_find_distrobox(found, sizeof found) == NULL) {
+    rvd_distrobox_engine engine;
+    rvd_find_distrobox_engine(&engine);
+    if (c->kind != RVD_KIND_INTEGRATED_CONTAINER || rvd_find_distrobox(found, sizeof found) == NULL ||
+        strcmp(engine.manager, "podman") != 0 || !engine.rootless) {
         unavailable_reply(out, "This workload is not managed by rootless Distrobox here.");
         return out->used;
     }
-    return RVD_COMPAT_NOT_PORTED;
+    return distrobox_operation(c, fields[2], n == 4 ? fields[3] : NULL, found, out);
 }
 
 static void rejected(output *out, const char *reason)

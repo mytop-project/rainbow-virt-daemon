@@ -16,6 +16,14 @@ int rvd_libvirt_capabilities_reply(int system, char *buf, size_t capacity);
 /* `providers`: one record per provider (Distrobox, libvirt session and system, Podman system and user). */
 int rvd_providers_reply(char *buf, size_t capacity);
 
+/* The engine Distrobox will use and what decided it, in Distrobox's own order (Kotlin distroboxEngine). */
+typedef struct {
+    char manager[256];  /* "" for none */
+    char source[512];
+    int rootless;
+} rvd_distrobox_engine;
+void rvd_find_distrobox_engine(rvd_distrobox_engine *engine);
+
 /* `resource-observations`: this daemon's own cgroup aggregate, read only. */
 int rvd_resource_observations_reply(char *buf, size_t capacity);
 
