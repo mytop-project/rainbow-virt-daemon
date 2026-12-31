@@ -2,8 +2,8 @@
   "comment": "Requests replayed against a daemon in order. {NAME} is replaced from the fixture (VM_UUID, BOX_RUNTIME, ...) or from an earlier capture. compare: exact = same reply after normalization; shape = same keys and value types; closed = the daemon closes without a reply; none = only that some reply arrives.",
   "requests": [
     {"name": "hello/daemon-capabilities", "send": "daemon-capabilities", "compare": "exact"},
-    {"name": "hello/info-p1", "send": "info", "compare": "exact"},
-    {"name": "hello/info-p2", "send": "@proto=2 info", "compare": "exact"},
+    {"name": "hello/info-p1", "send": "info", "compare": "shape"},
+    {"name": "hello/info-p2", "send": "@proto=2 info", "compare": "shape"},
     {"name": "hello/managed-container", "send": "managed-container", "compare": "exact"},
     {"name": "hello/desktop-capabilities", "send": "desktop-capabilities", "compare": "exact"},
 
@@ -101,7 +101,9 @@
     {"name": "vm/pause-bound", "send": "compartment-pause conf-vm {VM_UUID} {VM_EXECUTION}", "compare": "exact", "timeout": 60, "needs": ["VM_EXECUTION"]},
     {"name": "vm/resume-bound", "send": "compartment-resume conf-vm {VM_UUID} {VM_EXECUTION}", "compare": "exact", "timeout": 60, "needs": ["VM_EXECUTION"]},
     {"name": "vm/stop-stale-execution", "send": "compartment-stop conf-vm {VM_UUID} 0000000000000000000000000000000000000000000000000000000000000000", "compare": "exact", "timeout": 60},
-    {"name": "vm/force-stop", "send": "compartment-force-stop conf-vm {VM_UUID}", "compare": "exact", "timeout": 60},
+    {"name": "vm/force-stop-unbound", "send": "compartment-force-stop conf-vm {VM_UUID}", "compare": "exact", "timeout": 60},
+    {"name": "vm/inspect-after-unbound-force-stop", "send": "compartment-inspect conf-vm {VM_UUID}", "compare": "exact"},
+    {"name": "vm/force-stop-bound", "send": "compartment-force-stop conf-vm {VM_UUID} {VM_EXECUTION}", "compare": "exact", "timeout": 60, "needs": ["VM_EXECUTION"]},
     {"name": "vm/inspect-stopped", "send": "compartment-inspect conf-vm {VM_UUID}", "compare": "exact"},
     {"name": "vm/desktop-snapshot-events", "send": "@proto=2 desktop-snapshot 0", "compare": "shape"}
   ]

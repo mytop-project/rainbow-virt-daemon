@@ -49,8 +49,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg"
-          mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_RUNTIME_DIR/rainbow-virtd" "$RUNNER_TEMP/inventory" out
+          # A real user session, so rootless Podman uses systemd's cgroups and can pause and report cgroup readings, as on
+          # a desktop. Without one, Podman falls back to cgroupfs and the recording would show runner limits instead.
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          for _ in $(seq 100); do test -S "$XDG_RUNTIME_DIR/bus" && break; sleep 0.1; done
+          test -S "$XDG_RUNTIME_DIR/bus"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          mkdir -m 700 -p "$XDG_RUNTIME_DIR/rainbow-virtd" "$RUNNER_TEMP/inventory" out
           sock="$XDG_RUNTIME_DIR/rainbow-virtd/agent.sock"
           # Each pass starts from new workloads and a new daemon, so the second pass sees what the first one saw.
           start() {
@@ -81,7 +87,7 @@ jobs:
         run: |
           mkdir -p out
           cp -f "$RUNNER_TEMP"/inventory/compartments.json out/ 2>/dev/null || true
-          XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg" virsh -c qemu:///session list --all > out/virsh.txt 2>&1 || true
+          XDG_RUNTIME_DIR="/run/user/$(id -u)" virsh -c qemu:///session list --all > out/virsh.txt 2>&1 || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
