@@ -15,6 +15,41 @@ that daemon disagree, the daemon's behavior is what clients depend on today, and
 - A reply is at most 16 KiB, except `compartment-statuses` (32 KiB). A request longer than 224 bytes is refused.
 - Timeouts: reading the request and writing the reply each give up after 2 seconds. A slow operation names its own limit.
 
+## Framed mode (protocol 3, native runtime only)
+
+A connection whose first four bytes are `00 52 56 33` (`\0RV3`) is in framed mode for its whole life. After the preamble
+each request is a frame: a 4-byte big-endian body length, a 4-byte big-endian request id chosen by the client, then the
+body. The body is one command in the same words as a line request (`hello`, `provider-capabilities`, ...), UTF-8, with
+no control characters, at most 262144 bytes. Each reply is a frame with the same id and a JSON body of at most 4 MiB.
+
+- Any number of requests per connection. They are answered one at a time, in order; the daemon reads the next frame only
+  after the previous reply is sent, so a client that does not read cannot make the daemon buffer without limit.
+- A reply body is the same JSON object the line protocol returns for that command, except errors, which carry a stable
+  code: `{"error": {"code": "<CODE>", "reason": "<plain sentence>"}}`. Codes: `INVALID_REQUEST` (body not a valid command
+  line), `PERMISSION_DENIED` (this caller may not run it), `UNSUPPORTED_OPERATION` (allowed, not implemented here),
+  `REQUEST_TOO_LARGE` (the length field is over the limit; the daemon answers with that id and closes the connection),
+  `REPLY_TOO_LARGE`.
+- Timing: a frame has to arrive within 2 seconds of the last byte received; between frames a connection may stay idle
+  for 300 seconds.
+- A first byte of NUL that does not start the preamble is an invalid line request.
+- Line requests (protocols 1 and 2) are unchanged and still one per connection. `@proto=3` on a line is refused: protocol 3
+  exists only as framed mode. `hello` reports `framedProtocol` and the `limits` (`lineRequest`, `frameRequest`,
+  `frameReply`).
+
+## Connections, activation and trust (native runtime)
+
+- Many connections are served at once in one poll loop (at most 64 at a time; more wait in the listen backlog). A peer that
+  stops half way through a request is dropped after 2 seconds and never holds up anyone else.
+- `--socket-activated` serves the one listening socket systemd passes (`LISTEN_PID`, `LISTEN_FDS=1`, descriptor 3) and never
+  removes its path; `--idle-exit SECONDS` exits after that long with no connection. `--listen PATH` creates the socket
+  itself (mode 0600).
+- The trust list is read once at start from `--trust FILE` (default `/usr/share/rainbow-virt-daemon/trust.conf`). One rule
+  per line: `shell EXECUTABLE CGROUP_PREFIX`. The file must be a regular file owned by root and writable by nobody else;
+  a missing file trusts nobody, and a file that is unsafe or has any malformed line is ignored whole (fail closed).
+- A caller matches a rule only when its executable is exactly the rule's, its cgroup is the rule's scope or below it, and
+  it is not dumpable (the program called `prctl(PR_SET_DUMPABLE, 0)`, so other programs of the same user cannot attach to
+  it or read its memory). The daemon reads this from the system (root ownership of `/proc/PID`), never from the request.
+
 ## Protocol versions
 
 - A request may begin with `@proto=N ` (N is 1 or 2; the current maximum is 2). Without it the client is protocol 1 and

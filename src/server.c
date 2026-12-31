@@ -8,61 +8,62 @@
 #include "rvd_request.h"
 
 #include <errno.h>
-#include <stdio.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
+/* A request has to arrive, and a reply has to leave, within this long of the last progress. */
 #define IO_TIMEOUT_MS 2000
-#define REPLY_LIMIT (16 * 1024)
+/* A framed connection may wait this long between requests. */
+#define FRAMED_IDLE_MS 300000
+/* Connections served at once. The listener is not polled while all are in use, so later callers wait in the backlog. */
+#define MAX_CONNECTIONS 64
+#define LINE_REPLY_LIMIT (16 * 1024)
+#define FRAME_HEADER 8
 
-/* Reads one line (without its newline) of at most RVD_MAX_REQUEST bytes. Returns its length or -1. */
-static int read_line(int fd, char *line)
-{
-    int length = 0;
-    for (;;) {
-        struct pollfd waiting = {.fd = fd, .events = POLLIN, .revents = 0};
-        if (poll(&waiting, 1, IO_TIMEOUT_MS) <= 0) {
-            return -1;
-        }
-        char c;
-        ssize_t got = read(fd, &c, 1);
-        if (got <= 0) {
-            return -1;
-        }
-        if (c == '\n') {
-            line[length] = '\0';
-            return length;
-        }
-        if (c == 0 || length >= RVD_MAX_REQUEST) {
-            return -1;
-        }
-        line[length++] = c;
-    }
-}
+static const size_t LINE_LIMIT = RVD_MAX_REQUEST;
+static const size_t PREAMBLE_SIZE = RVD_FRAMED_PREAMBLE_SIZE;
+static const size_t FRAME_REQUEST_LIMIT = RVD_FRAME_MAX_REQUEST;
+static const size_t FRAME_REPLY_LIMIT = RVD_FRAME_MAX_REPLY;
 
-static int write_all(int fd, const char *data, size_t length)
+typedef enum { MODE_UNDECIDED, MODE_LINE, MODE_FRAMED } conn_mode;
+
+typedef struct {
+    int fd;
+    conn_mode mode;
+    rvd_caller caller;
+    rvd_class klass;
+    char *in;
+    size_t in_used;
+    size_t in_capacity;
+    char *out;
+    size_t out_used;
+    size_t out_sent;
+    int64_t deadline_ms;
+    int close_after_write;
+} connection;
+
+typedef struct {
+    const rvd_serve_options *options;
+    connection conns[MAX_CONNECTIONS];
+    size_t count;
+    int served;
+} server;
+
+static int64_t now_ms(void)
 {
-    while (length > 0) {
-        struct pollfd ready = {.fd = fd, .events = POLLOUT, .revents = 0};
-        if (poll(&ready, 1, IO_TIMEOUT_MS) <= 0) {
-            return -1;
-        }
-        ssize_t put = send(fd, data, length, MSG_NOSIGNAL);
-        if (put < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -1;
-        }
-        data += put;
-        length -= (size_t)put;
-    }
-    return 0;
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
 static int same_user(int fd)
@@ -72,86 +73,457 @@ static int same_user(int fd)
     return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0 && peer.uid == geteuid();
 }
 
-static int error_reply(char *buf, size_t capacity)
+static void put_u32(char *at, uint32_t value)
 {
-    static const char text[] = "{\"error\":\"" RVD_INVALID "\"}";
-    if (capacity < sizeof text) {
-        return 0;
-    }
-    memcpy(buf, text, sizeof text);
-    return (int)sizeof text - 1;
+    at[0] = (char)(value >> 24);
+    at[1] = (char)(value >> 16);
+    at[2] = (char)(value >> 8);
+    at[3] = (char)value;
 }
 
-static const char DENIED[] = "{\"error\":\"" RVD_DENIED "\"}";
-
-static void answer(int fd, rvd_class klass, const rvd_caller *caller)
+static uint32_t get_u32(const char *at)
 {
-    char line[RVD_MAX_REQUEST + 1];
-    char reply[REPLY_LIMIT + 2];
+    const unsigned char *b = (const unsigned char *)at;
+    return (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | (uint32_t)b[3];
+}
+
+static void drop(server *s, size_t index)
+{
+    connection *c = &s->conns[index];
+    close(c->fd);
+    free(c->in);
+    free(c->out);
+    s->conns[index] = s->conns[s->count - 1];
+    s->count--;
+}
+
+/* Queues `length` bytes to send. Returns 0, or -1 when memory runs out (the connection is then closed). */
+static int queue(connection *c, const char *data, size_t length)
+{
+    char *grown = realloc(c->out, c->out_used + length);
+    if (grown == NULL) {
+        return -1;
+    }
+    c->out = grown;
+    memcpy(c->out + c->out_used, data, length);
+    c->out_used += length;
+    return 0;
+}
+
+static void audit(rvd_decision decision, const connection *c, const char *command)
+{
+    char line[160];
+    if (rvd_audit_line(decision, &c->caller, c->klass, command, line, sizeof line) > 0) {
+        fprintf(stderr, "rainbow-virt-daemon: %s\n", line);
+    }
+}
+
+/* ----- line mode (protocols 1 and 2): one request, one reply, then the connection closes ----- */
+
+static void line_reply(connection *c, const char *body, size_t length)
+{
+    if (queue(c, body, length) == 0) {
+        queue(c, "\n", 1);
+    }
+    c->close_after_write = 1;
+}
+
+static void line_error(connection *c, const char *reason)
+{
+    char body[256];
+    int length = snprintf(body, sizeof body, "{\"error\":\"%s\"}", reason);
+    line_reply(c, body, (size_t)length);
+}
+
+static void answer_line(server *s, connection *c, char *line)
+{
     rvd_request request;
-    int length = read_line(fd, line);
-    int body;
-    if (length < 0 || rvd_parse_request(line, &request) != 0) {
-        body = error_reply(reply, sizeof reply);
-    } else {
-        rvd_decision decision = rvd_decide(klass, request.command);
-        char audit[160];
-        if (rvd_audit_line(decision, caller, klass, request.command, audit, sizeof audit) > 0) {
-            fprintf(stderr, "rainbow-virt-daemon: %s\n", audit);
+    s->served++;
+    if (rvd_parse_request(line, &request) != 0) {
+        line_error(c, RVD_INVALID);
+        return;
+    }
+    rvd_decision decision = rvd_decide(c->klass, request.command);
+    audit(decision, c, request.command);
+    if (decision == RVD_DENY) {
+        line_error(c, RVD_DENIED);
+        return;
+    }
+    char reply[LINE_REPLY_LIMIT];
+    int length = rvd_reply(&request, c->klass, reply, sizeof reply);
+    if (length < 0) {
+        line_error(c, RVD_INVALID);
+        return;
+    }
+    line_reply(c, reply, (size_t)length);
+}
+
+static void process_line(server *s, connection *c)
+{
+    size_t scan = c->in_used < LINE_LIMIT + 1 ? c->in_used : LINE_LIMIT + 1;
+    for (size_t i = 0; i < scan; i++) {
+        if (c->in[i] == '\0') {
+            s->served++;
+            line_error(c, RVD_INVALID);
+            return;
         }
-        if (decision == RVD_DENY) {
-            memcpy(reply, DENIED, sizeof DENIED);
-            body = (int)sizeof DENIED - 1;
+        if (c->in[i] == '\n') {
+            c->in[i] = '\0';
+            answer_line(s, c, c->in);
+            return;
+        }
+    }
+    if (c->in_used > LINE_LIMIT) {
+        s->served++;
+        line_error(c, RVD_INVALID); /* longer than the limit: refused, never answered as if it were shorter */
+    }
+}
+
+/* ----- framed mode (protocol 3): length-prefixed requests and replies, many per connection ----- */
+
+static int frame(connection *c, uint32_t id, const char *body, size_t length)
+{
+    char header[FRAME_HEADER];
+    put_u32(header, (uint32_t)length);
+    put_u32(header + 4, id);
+    return queue(c, header, sizeof header) == 0 && queue(c, body, length) == 0 ? 0 : -1;
+}
+
+static int frame_error(connection *c, uint32_t id, const char *code, const char *reason)
+{
+    char body[320];
+    int length = snprintf(body, sizeof body, "{\"error\":{\"code\":\"%s\",\"reason\":\"%s\"}}", code, reason);
+    return frame(c, id, body, (size_t)length);
+}
+
+static int answer_frame(server *s, connection *c, uint32_t id, char *body, size_t length)
+{
+    rvd_request request;
+    s->served++;
+    if (rvd_parse_framed(body, length, &request) != 0) {
+        return frame_error(c, id, "INVALID_REQUEST", RVD_INVALID);
+    }
+    rvd_decision decision = rvd_decide(c->klass, request.command);
+    audit(decision, c, request.command);
+    if (decision == RVD_DENY) {
+        return frame_error(c, id, "PERMISSION_DENIED", RVD_DENIED);
+    }
+    if (!rvd_operation_known(request.command)) {
+        return frame_error(c, id, "UNSUPPORTED_OPERATION", RVD_UNSUPPORTED);
+    }
+    for (size_t capacity = 16 * 1024; capacity <= FRAME_REPLY_LIMIT; capacity *= 2) {
+        char *reply = malloc(capacity);
+        if (reply == NULL) {
+            return -1;
+        }
+        int written = rvd_reply(&request, c->klass, reply, capacity);
+        if (written >= 0) {
+            int result = frame(c, id, reply, (size_t)written);
+            free(reply);
+            return result;
+        }
+        free(reply);
+    }
+    return frame_error(c, id, "REPLY_TOO_LARGE", "The reply is larger than the framed protocol allows.");
+}
+
+/* Answers one complete frame, if there is one and nothing is still waiting to be sent (one request at a time per
+ * connection, so a client that does not read its replies cannot make the daemon buffer without limit). Returns 1 when
+ * a frame was answered, 0 when more input is needed, -1 when the connection must close. */
+static int process_frame(server *s, connection *c)
+{
+    if (c->out_used > c->out_sent || c->in_used < FRAME_HEADER) {
+        return 0;
+    }
+    uint32_t length = get_u32(c->in);
+    uint32_t id = get_u32(c->in + 4);
+    if ((size_t)length > FRAME_REQUEST_LIMIT) {
+        s->served++;
+        frame_error(c, id, "REQUEST_TOO_LARGE", "The request is larger than the framed protocol allows.");
+        c->close_after_write = 1; /* the rest of the stream cannot be framed reliably any more */
+        return -1;
+    }
+    if (c->in_used < FRAME_HEADER + (size_t)length) {
+        return 0;
+    }
+    char *body = malloc((size_t)length + 1);
+    if (body == NULL) {
+        return -1;
+    }
+    memcpy(body, c->in + FRAME_HEADER, length);
+    body[length] = '\0';
+    int result = answer_frame(s, c, id, body, length);
+    free(body);
+    size_t consumed = FRAME_HEADER + (size_t)length;
+    memmove(c->in, c->in + consumed, c->in_used - consumed);
+    c->in_used -= consumed;
+    return result < 0 ? -1 : 1;
+}
+
+/* ----- connection handling ----- */
+
+/* Returns 0 to keep the connection, -1 to drop it. */
+static int process_input(server *s, connection *c)
+{
+    if (c->mode == MODE_UNDECIDED && c->in_used > 0) {
+        if (c->in[0] != '\0') {
+            c->mode = MODE_LINE;
         } else {
-            body = rvd_reply(&request, klass, reply, REPLY_LIMIT);
-            if (body < 0) {
-                body = error_reply(reply, sizeof reply);
+            size_t have = c->in_used < PREAMBLE_SIZE ? c->in_used : PREAMBLE_SIZE;
+            if (memcmp(c->in, RVD_FRAMED_PREAMBLE, have) != 0) {
+                c->mode = MODE_LINE; /* a NUL that does not start the preamble is an invalid line */
+            } else if (have < PREAMBLE_SIZE) {
+                return 0;
+            } else {
+                c->mode = MODE_FRAMED;
+                memmove(c->in, c->in + PREAMBLE_SIZE, c->in_used - PREAMBLE_SIZE);
+                c->in_used -= PREAMBLE_SIZE;
             }
         }
     }
-    reply[body] = '\n';
-    write_all(fd, reply, (size_t)body + 1);
+    if (c->mode == MODE_LINE && !c->close_after_write) {
+        process_line(s, c);
+    } else if (c->mode == MODE_FRAMED && !c->close_after_write) {
+        int result;
+        while ((result = process_frame(s, c)) == 1) {
+            if (s->options->max_requests > 0 && s->served >= s->options->max_requests) {
+                c->close_after_write = 1;
+                break;
+            }
+        }
+        if (result < 0 && !c->close_after_write) {
+            return -1;
+        }
+    }
+    return 0;
 }
 
-int rvd_serve(const char *path, int max_requests)
+static int read_input(connection *c)
 {
-    struct sockaddr_un address;
-    if (strlen(path) >= sizeof address.sun_path) {
+    size_t limit = c->mode == MODE_FRAMED ? FRAME_HEADER + FRAME_REQUEST_LIMIT : LINE_LIMIT + 1 + PREAMBLE_SIZE;
+    if (c->in_used >= limit) {
+        return 0; /* a full buffer is processed before more is read */
+    }
+    if (c->in_capacity - c->in_used < 4096 && c->in_capacity < limit) {
+        size_t capacity = c->in_capacity * 2 > limit ? limit : c->in_capacity * 2;
+        char *grown = realloc(c->in, capacity);
+        if (grown == NULL) {
+            return -1;
+        }
+        c->in = grown;
+        c->in_capacity = capacity;
+    }
+    ssize_t got = recv(c->fd, c->in + c->in_used, c->in_capacity - c->in_used, 0);
+    if (got < 0) {
+        return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+    }
+    if (got == 0) {
         return -1;
     }
-    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    c->in_used += (size_t)got;
+    return 0;
+}
+
+static int write_output(connection *c)
+{
+    while (c->out_sent < c->out_used) {
+        ssize_t put = send(c->fd, c->out + c->out_sent, c->out_used - c->out_sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (put < 0) {
+            return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+        }
+        c->out_sent += (size_t)put;
+    }
+    c->out_used = 0;
+    c->out_sent = 0;
+    return 0;
+}
+
+static void set_deadline(connection *c)
+{
+    int waiting_between_frames = c->mode == MODE_FRAMED && c->in_used == 0 && c->out_used == 0;
+    c->deadline_ms = now_ms() + (waiting_between_frames ? FRAMED_IDLE_MS : IO_TIMEOUT_MS);
+}
+
+static void accept_one(server *s, int listener)
+{
+    int fd = accept4(listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    if (fd < 0) {
+        return;
+    }
+    connection c;
+    memset(&c, 0, sizeof c);
+    c.fd = fd;
+    if (!same_user(fd) || rvd_caller_read(fd, &c.caller) != 0) {
+        close(fd);
+        return;
+    }
+    c.klass = rvd_classify(&c.caller, s->options->rules, s->options->rules ? s->options->rule_count : 0);
+    c.in_capacity = 512;
+    c.in = malloc(c.in_capacity);
+    if (c.in == NULL) {
+        close(fd);
+        return;
+    }
+    c.mode = MODE_UNDECIDED;
+    set_deadline(&c);
+    s->conns[s->count++] = c;
+}
+
+static int open_listener(const rvd_serve_options *options)
+{
+    if (options->listen_fd >= 0) {
+        int flags = fcntl(options->listen_fd, F_GETFL);
+        if (flags < 0 || fcntl(options->listen_fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+            return -1;
+        }
+        return options->listen_fd;
+    }
+    struct sockaddr_un address;
+    if (options->path == NULL || strlen(options->path) >= sizeof address.sun_path) {
+        return -1;
+    }
+    int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (listener < 0) {
         return -1;
     }
     memset(&address, 0, sizeof address);
     address.sun_family = AF_UNIX;
-    strcpy(address.sun_path, path);
-    unlink(path);
+    strcpy(address.sun_path, options->path);
+    unlink(options->path);
     mode_t old = umask(0177);
     int bound = bind(listener, (struct sockaddr *)&address, sizeof address);
     umask(old);
-    if (bound != 0 || listen(listener, 8) != 0) {
+    if (bound != 0 || listen(listener, 16) != 0) {
         close(listener);
         return -1;
     }
-    int served = 0;
-    while (max_requests <= 0 || served < max_requests) {
-        int peer = accept(listener, NULL, NULL);
-        if (peer < 0) {
+    return listener;
+}
+
+int rvd_activation_fd(void)
+{
+    const char *pid = getenv("LISTEN_PID");
+    const char *fds = getenv("LISTEN_FDS");
+    if (pid == NULL || fds == NULL) {
+        return -1;
+    }
+    char *end;
+    long owner = strtol(pid, &end, 10);
+    if (*end != '\0' || owner != (long)getpid()) {
+        return -1;
+    }
+    long count = strtol(fds, &end, 10);
+    if (*end != '\0' || count != 1) {
+        return -1; /* exactly one socket is expected; anything else is a unit file mistake */
+    }
+    struct stat info;
+    if (fstat(3, &info) != 0 || !S_ISSOCK(info.st_mode)) {
+        return -1;
+    }
+    unsetenv("LISTEN_PID");
+    unsetenv("LISTEN_FDS");
+    unsetenv("LISTEN_FDNAMES");
+    return 3;
+}
+
+int rvd_serve_with(const rvd_serve_options *options)
+{
+    int listener = open_listener(options);
+    if (listener < 0) {
+        return -1;
+    }
+    server *s = calloc(1, sizeof *s);
+    if (s == NULL) {
+        return -1;
+    }
+    s->options = options;
+    int64_t idle_since = now_ms();
+    struct pollfd fds[MAX_CONNECTIONS + 1];
+
+    for (;;) {
+        int done = options->max_requests > 0 && s->served >= options->max_requests;
+        if (done && s->count == 0) {
+            break;
+        }
+        int64_t now = now_ms();
+        int timeout = -1;
+        size_t n = 0;
+        int listening = !done && s->count < MAX_CONNECTIONS;
+        if (listening) {
+            fds[n++] = (struct pollfd){.fd = listener, .events = POLLIN, .revents = 0};
+        }
+        for (size_t i = 0; i < s->count; i++) {
+            connection *c = &s->conns[i];
+            short events = c->out_used > c->out_sent ? POLLOUT : POLLIN;
+            fds[n++] = (struct pollfd){.fd = c->fd, .events = events, .revents = 0};
+            int64_t left = c->deadline_ms - now;
+            int ms = left < 0 ? 0 : (int)left;
+            if (timeout < 0 || ms < timeout) {
+                timeout = ms;
+            }
+        }
+        if (s->count == 0 && options->idle_exit_seconds > 0) {
+            int64_t left = idle_since + (int64_t)options->idle_exit_seconds * 1000 - now;
+            if (left <= 0) {
+                break;
+            }
+            timeout = (int)left;
+        }
+        int ready = poll(fds, n, timeout);
+        if (ready < 0) {
             if (errno == EINTR) {
                 continue;
             }
             break;
         }
-        rvd_caller caller;
-        if (same_user(peer) && rvd_caller_read(peer, &caller) == 0) {
-            /* The trust list is empty until the package names the Environment Manager: every program is read only. */
-            answer(peer, rvd_classify(&caller, NULL, 0), &caller);
+        size_t first = listening ? 1 : 0;
+        /* Walk the connections from the end, so dropping one (which moves the last into its place) skips nothing. */
+        for (size_t k = s->count; k-- > 0;) {
+            connection *c = &s->conns[k];
+            short revents = fds[first + k].revents;
+            int keep = 1;
+            if (revents & (POLLERR | POLLNVAL)) {
+                keep = 0;
+            } else if (revents & POLLOUT) {
+                keep = write_output(c) == 0;
+                if (keep && c->out_used == 0) {
+                    if (c->close_after_write) {
+                        keep = 0;
+                    } else if (process_input(s, c) != 0) {
+                        keep = 0; /* frames that arrived while the reply was being sent */
+                    }
+                }
+                set_deadline(c);
+            } else if (revents & (POLLIN | POLLHUP)) {
+                keep = read_input(c) == 0 && process_input(s, c) == 0;
+                set_deadline(c);
+            } else if (now_ms() >= c->deadline_ms) {
+                keep = 0; /* a stalled peer never holds the daemon up */
+            }
+            if (!keep) {
+                drop(s, k);
+            }
         }
-        close(peer);
-        served++;
+        if (listening && (fds[0].revents & POLLIN)) {
+            accept_one(s, listener);
+        }
+        if (s->count > 0) {
+            idle_since = now_ms();
+        }
     }
-    close(listener);
-    unlink(path);
+    for (size_t i = s->count; i-- > 0;) {
+        drop(s, i);
+    }
+    free(s);
+    if (options->listen_fd < 0) {
+        close(listener);
+        unlink(options->path);
+    }
     return 0;
+}
+
+int rvd_serve(const char *path, int max_requests)
+{
+    rvd_serve_options options = {path, -1, max_requests, 0, NULL, 0};
+    return rvd_serve_with(&options);
 }

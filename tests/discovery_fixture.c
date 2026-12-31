@@ -5,8 +5,8 @@
 /* Exercise a trusted identity without installing any trust rule in the daemon. */
 int main(void)
 {
-    const rvd_caller caller = {.exe = "/fixture", .cgroup = "/test/shell"};
-    const rvd_trust_rule rule = {"/fixture", "/test/", RVD_CLASS_SHELL};
+    const rvd_caller caller = {.exe = "/fixture", .cgroup = "/test/shell", .nondumpable = 1};
+    const rvd_trust_rule rule = {"/fixture", "/test/", RVD_CLASS_SHELL, 0};
     rvd_class klass = rvd_classify(&caller, &rule, 1);
     const char *commands[] = {"hello", "provider-capabilities", "compartment-start abc"};
     char buf[16384];

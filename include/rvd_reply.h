@@ -14,4 +14,7 @@
  * does not fit. An operation this runtime does not implement yet gets the protocol's error object. */
 int rvd_reply(const rvd_request *request, rvd_class klass, char *buf, size_t capacity);
 
+/* 1 when `command` names an operation this runtime implements. */
+int rvd_operation_known(const char *command);
+
 #endif

@@ -70,8 +70,10 @@ static const struct {
 
 static void hello(output *out, rvd_class klass)
 {
-    append(out, "{\"schemaVersion\":1,\"protocol\":%d,\"callerClass\":\"%s\",\"operations\":[",
-           RVD_MAX_PROTOCOL, klass == RVD_CLASS_SHELL ? "shell" : "unknown");
+    append(out, "{\"schemaVersion\":1,\"protocol\":%d,\"framedProtocol\":%d,\"limits\":{\"lineRequest\":%d,"
+                "\"frameRequest\":%d,\"frameReply\":%d},\"callerClass\":\"%s\",\"operations\":[",
+           RVD_MAX_PROTOCOL, RVD_FRAMED_PROTOCOL, RVD_MAX_REQUEST, RVD_FRAME_MAX_REQUEST, RVD_FRAME_MAX_REPLY,
+           klass == RVD_CLASS_SHELL ? "shell" : "unknown");
     const char *separator = "";
     for (size_t i = 0; i < sizeof operations / sizeof operations[0]; ++i) {
         if (rvd_decide(klass, operations[i].name) == RVD_ALLOW) {
@@ -81,6 +83,16 @@ static void hello(output *out, rvd_class klass)
     }
     append(out, "],\"errorCodes\":{\"INVALID_REQUEST\":\"" RVD_INVALID "\","
                 "\"PERMISSION_DENIED\":\"" RVD_DENIED "\",\"UNSUPPORTED_OPERATION\":\"" RVD_UNSUPPORTED "\"}}");
+}
+
+int rvd_operation_known(const char *command)
+{
+    for (size_t i = 0; i < sizeof operations / sizeof operations[0]; ++i) {
+        if (strcmp(command, operations[i].name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int rvd_reply(const rvd_request *request, rvd_class klass, char *buf, size_t capacity)

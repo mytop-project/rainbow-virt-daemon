@@ -24,3 +24,6 @@ find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_test(NAME discovery COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/discovery.py
          $<TARGET_FILE:rainbow-virt-daemon> $<TARGET_FILE:discovery_fixture>)
 set_tests_properties(discovery PROPERTIES TIMEOUT 15)
+add_test(NAME framed COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/framed.py
+         $<TARGET_FILE:rainbow-virt-daemon>)
+set_tests_properties(framed PROPERTIES TIMEOUT 30)

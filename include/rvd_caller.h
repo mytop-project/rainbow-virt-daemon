@@ -16,15 +16,41 @@ typedef struct {
     int pid;
     char exe[256];    /* target of /proc/PID/exe; empty when it cannot be read or the file was replaced */
     char cgroup[256]; /* the unified cgroup path of the process; empty when it cannot be read */
+    int nondumpable;  /* 1 when the process set itself not dumpable (its /proc files belong to root), so another program
+                       * of the same user cannot attach to it or read its memory */
 } rvd_caller;
 
 /* One entry of the trust list: a program counts as `class` only when its executable is exactly `exe` AND its cgroup path
- * matches the named scope or a descendant at a slash boundary. A trailing slash requires a descendant. */
+ * matches the named scope or a descendant at a slash boundary AND it is not dumpable. A trailing slash requires a
+ * descendant. `allow_dumpable` exists for tests only; no packaged rule sets it. */
 typedef struct {
     const char *exe;
     const char *cgroup_prefix;
     rvd_class klass;
+    int allow_dumpable;
 } rvd_trust_rule;
+
+/* Storage for a trust list read from a file. */
+#define RVD_TRUST_MAX 16
+typedef struct {
+    char exe[256];
+    char cgroup_prefix[256];
+} rvd_trust_text;
+
+typedef struct {
+    rvd_trust_text text[RVD_TRUST_MAX];
+    rvd_trust_rule rules[RVD_TRUST_MAX];
+    size_t count;
+} rvd_trust_list;
+
+/* Parses trust list text: one rule per line, `shell EXE CGROUP_PREFIX`, both absolute paths without spaces; blank lines
+ * and lines starting with # are ignored. Returns the number of rules, or -1 when any line is malformed or there are too
+ * many (then `out` holds no rules: a list that does not read cleanly trusts nobody). */
+int rvd_trust_parse(const char *text, rvd_trust_list *out);
+
+/* Reads the trust list at `path`. A missing file is an empty list (returns 0). The file must be a regular file owned by
+ * root and writable by nobody else; otherwise, or when it does not parse, the list is empty and -1 is returned. */
+int rvd_trust_load(const char *path, rvd_trust_list *out);
 
 /* Reads the credentials of the peer of the connected Unix socket `fd`. When the kernel offers a pidfd for the peer it
  * is used to confirm the process is still the one that connected. Returns 0, or -1 when the peer cannot be identified. */
