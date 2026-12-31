@@ -83,10 +83,17 @@ jobs:
             --trust /etc/rainbow-virt-daemon/trust.conf --audit "$RUNNER_TEMP/audit.log" 2> out/daemon.log &
           for _ in $(seq 100); do test -S "$sock" && break; sleep 0.1; done
           status=0
-          systemd-run --user --scope --quiet --slice=rvd-conformance.slice --unit=rvd-conformance-check -- \
+          systemd-run --user --scope --quiet --slice=rvdconformance.slice --unit=rvd-conformance-check -- \
             "$python3" -I scripts/conformance.py check "$sock" out/vars.json conformance/kotlin-c3e9cea.json \
             --only-file conformance/ported.txt --not-dumpable --report out/report.json || status=$?
-          grep -c 'class=shell' out/daemon.log || { echo "The checker was never trusted:"; tail -5 out/daemon.log; exit 1; }
+          grep -c 'class=shell' out/daemon.log || {
+            echo "The checker was never trusted. Trust list, the checker's scope and the daemon's capability:"
+            cat trust.conf
+            systemd-run --user --scope --quiet --slice=rvdconformance.slice -- cat /proc/self/cgroup
+            getcap "$RUNNER_TEMP/rainbow-virt-daemon"
+            head -5 out/daemon.log
+            exit 1
+          }
           exit $status
 
   publish:
