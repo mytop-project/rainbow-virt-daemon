@@ -50,17 +50,32 @@ jobs:
         run: |
           set -euo pipefail
           export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg"
-          mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_RUNTIME_DIR/rainbow-virtd"
-          mkdir -m 700 -p "$RUNNER_TEMP/inventory" out
-          conformance/setup-fixture.sh out/vars.json "$RUNNER_TEMP/inventory/compartments.json"
+          mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_RUNTIME_DIR/rainbow-virtd" "$RUNNER_TEMP/inventory" out
           sock="$XDG_RUNTIME_DIR/rainbow-virtd/agent.sock"
-          MYTOP_COMPARTMENTS_FILE="$RUNNER_TEMP/inventory/compartments.json" \
-            kotlin/container-agent/build/install/rainbow-virtd/bin/rainbow-virtd --listen "$sock" > out/daemon.log 2>&1 &
-          for _ in $(seq 300); do test -S "$sock" && break; sleep 0.1; done
-          test -S "$sock" || { cat out/daemon.log; exit 1; }
-          python3 -I scripts/conformance.py record "$sock" out/vars.json out/replies.json \
+          # Each pass starts from new workloads and a new daemon, so the second pass sees what the first one saw.
+          start() {
+            virsh -c qemu:///session destroy rvd-conformance-vm >/dev/null 2>&1 || true
+            virsh -c qemu:///session undefine rvd-conformance-vm >/dev/null 2>&1 || true
+            podman rm -f rvd-conformance-box rvd-conformance-integrated >/dev/null 2>&1 || true
+            conformance/setup-fixture.sh out/vars-$1.json "$RUNNER_TEMP/inventory/compartments.json" 2>/dev/null
+            rm -f "$sock"
+            MYTOP_COMPARTMENTS_FILE="$RUNNER_TEMP/inventory/compartments.json" \
+              kotlin/container-agent/build/install/rainbow-virtd/bin/rainbow-virtd --listen "$sock" > out/daemon-$1.log 2>&1 &
+            daemon=$!
+            for _ in $(seq 300); do test -S "$sock" && break; sleep 0.1; done
+            test -S "$sock" || { cat out/daemon-$1.log; exit 1; }
+          }
+          start record
+          python3 -I scripts/conformance.py record "$sock" out/vars-record.json out/replies.json \
             --source "mytop-containers $CONTAINERS_REF (Kotlin rainbow-virtd, frozen)"
-          python3 -I scripts/conformance.py check "$sock" out/vars.json out/replies.json --report out/self-check.json
+          kill "$daemon"; wait "$daemon" || true
+          start check
+          status=0
+          python3 -I scripts/conformance.py check "$sock" out/vars-check.json out/replies.json --report out/self-check.json || status=$?
+          kill "$daemon"; wait "$daemon" || true
+          # Artifacts can't always be fetched, so the recording also goes into the log, compressed.
+          echo "RECORDING-BEGIN"; gzip -9c out/replies.json | base64 -w0; echo; echo "RECORDING-END"
+          exit $status
       - name: Keep the daemon's log
         if: always()
         run: |

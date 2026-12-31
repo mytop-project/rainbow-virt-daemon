@@ -185,10 +185,23 @@ def comparable(request, stored):
     return body
 
 
+def shorten(node):
+    """Long strings (a screenshot, a console capture) are only ever compared by type, so the recording keeps a stub."""
+    if isinstance(node, dict):
+        return {k: shorten(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [shorten(item) for item in node]
+    if isinstance(node, str) and len(node) > 512:
+        return f"<{len(node)} characters>"
+    return node
+
+
 def record(args):
     values = Values(args.vars)
     replies = []
     for request, line, stored in run(args.socket, values):
+        if request["compare"] == "shape" and "json" in stored:
+            stored["json"] = shorten(stored["json"])
         replies.append({"name": request["name"], "send": request["send"], "compare": request["compare"], **stored})
         shown = "closed" if stored.get("closed") else ("missing " + ",".join(stored["missing"]) if "missing" in stored else "")
         print(f"{request['name']:48} {stored.get('seconds', 0):6}s {shown}", flush=True)
