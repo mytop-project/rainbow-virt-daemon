@@ -14,16 +14,19 @@ find_package(Threads REQUIRED)
 pkg_check_modules(CRYPTO REQUIRED IMPORTED_TARGET "libcrypto >= 3.0")
 # json-c for reading the compartment inventory, any release from 0.15 on.
 pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET "json-c >= 0.15")
+# libxml2 for reading libvirt domain definitions, any release from 2.9 on.
+pkg_check_modules(LIBXML REQUIRED IMPORTED_TARGET "libxml-2.0 >= 2.9")
 
 add_library(rvd STATIC src/version.c src/request.c src/reply.c src/caller.c src/policy.c src/server.c src/events.c
-            src/libvirt.c src/audit.c src/jobs.c src/compat.c src/inventory.c src/providers.c)
+            src/libvirt.c src/audit.c src/jobs.c src/compat.c src/inventory.c src/providers.c
+            src/observe.c)
 target_include_directories(rvd PUBLIC include)
-target_link_libraries(rvd PUBLIC PkgConfig::LIBVIRT PkgConfig::CRYPTO PkgConfig::JSONC Threads::Threads)
+target_link_libraries(rvd PUBLIC PkgConfig::LIBVIRT PkgConfig::CRYPTO PkgConfig::JSONC PkgConfig::LIBXML Threads::Threads)
 
 add_executable(rainbow-virt-daemon src/main.c)
 target_link_libraries(rainbow-virt-daemon rvd)
 
-foreach(name version request policy server events libvirt audit jobs inventory)
+foreach(name version request policy server events libvirt audit jobs inventory observe)
     add_executable(test_${name} tests/test_${name}.c)
     target_link_libraries(test_${name} rvd)
     add_test(NAME ${name} COMMAND test_${name})

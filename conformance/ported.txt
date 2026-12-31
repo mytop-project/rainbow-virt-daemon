@@ -28,3 +28,15 @@ errors/execution-on-container
 vm/force-stop-unbound
 inventory/desktop-snapshot-stopped
 inventory/desktop-snapshot-since-bogus
+capabilities/
+isolation/vm
+isolation/box
+vm-config/
+enter/
+distrobox/
+resources/
+cpu/
+memory/
+display/
+console/
+execution/

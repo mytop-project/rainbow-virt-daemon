@@ -2,6 +2,7 @@
 
 #include "rvd_compat.h"
 #include "rvd_inventory.h"
+#include "rvd_observe.h"
 #include "rvd_providers.h"
 
 #include <errno.h>
@@ -173,7 +174,7 @@ static int desktop(const char *command, output *out)
             desktop_error(out, "Use desktop-isolation ID INSTANCE");
             return out->used;
         }
-        return RVD_COMPAT_NOT_PORTED;
+        return desktop_isolation(args[0], args[1], desktop_protocol, out);
     }
     if (strcmp(word, "desktop-validate") == 0) {
         if (count != 2) {
@@ -620,76 +621,36 @@ static void lifecycle_failed(output *out, const char *reason, int code)
     }
 }
 
-/* Podman's inspect, read as the Kotlin RootlessPodman did. */
-static void inspect_podman(const rvd_compartment *c, output *out)
+static void observe(const rvd_compartment *c, const char *expected, rvd_observation *obs)
 {
-    char *argv[] = {"/usr/bin/podman", "--remote=false", "container", "inspect", "--format",
-                    "{{.ID}} {{.State.Status}} {{.State.Pid}} {{.State.StartedAt.UnixNano}} "
-                    "{{range .Mounts}}{{if eq .Type \"bind\"}}x{{break}}{{end}}{{end}}-",
-                    "--", (char *)c->instance, NULL};
-    char text[4097];
-    size_t length;
-    int code;
-    int run = rvd_run(argv, 5000, text, sizeof text - 1, &length, &code);
-    if (run == RVD_RUN_NOT_STARTED || run == RVD_RUN_FAILED) {
-        put(out, "{\"type\":\"unavailable\",\"reason\":\"Could not start the local Podman provider\"}");
-        return;
+    if (c->kind == RVD_KIND_ROOTLESS_PODMAN) {
+        rvd_observe_podman(c->instance, obs);
+    } else if (c->kind == RVD_KIND_INTEGRATED_CONTAINER) {
+        rvd_observe_integrated(c->instance, obs);
+    } else {
+        rvd_observe_vm(libvirt_uri(c->kind), c->instance, expected, obs);
     }
-    if (run == RVD_RUN_TIMED_OUT) {
-        lifecycle_failed(out, "Podman timed out. The runtime state is unconfirmed", -1);
-        return;
-    }
-    if (run == RVD_RUN_TOO_LONG) {
-        lifecycle_failed(out, "Podman exceeded the output limit", -1);
-        return;
-    }
-    if (code != 0) {
-        lifecycle_failed(out, "Podman could not inspect this container. Check that the configured ID exists in the service "
-                              "user's rootless Podman store", code);
-        return;
-    }
-    text[length] = '\0';
-    while (length > 0 && (text[length - 1] == '\n' || text[length - 1] == ' ' || text[length - 1] == '\r')) {
-        text[--length] = '\0';
-    }
-    /* ID STATE PID STARTED MOUNTS, with an optional extra field or two from newer Podman */
-    char *fields[10];
-    size_t n = 0;
-    for (char *p = text; n < 10;) {
-        fields[n++] = p;
-        char *space = strchr(p, ' ');
-        if (space == NULL) {
-            break;
-        }
-        *space = '\0';
-        p = space + 1;
-    }
-    if (!(n == 5 || n == 6 || n == 7 || n == 9) || strcmp(fields[0], c->instance) != 0 ||
-        !rvd_state_name(fields[1], strlen(fields[1])) || (strcmp(fields[4], "-") != 0 && strcmp(fields[4], "x-") != 0)) {
-        lifecycle_failed(out, "Podman returned an invalid runtime observation", -1);
-        return;
-    }
-    put(out, "{\"type\":\"completed\",\"operation\":\"inspect\",\"containerId\":\"%s\",\"state\":\"%s\"}", c->instance,
-        fields[1]);
 }
 
-static void inspect_vm(const rvd_compartment *c, output *out)
+/* compartment-inspect: the provider's own inspect, as the Kotlin backends' execute(Inspect) did. */
+static void inspect_compartment(const rvd_compartment *c, output *out)
 {
-    char state[33];
-    int missing;
-    if (rvd_libvirt_domain_state(libvirt_uri(c->kind), c->instance, state, sizeof state, &missing) != 0) {
-        lifecycle_failed(out, c->kind == RVD_KIND_LIBVIRT_QEMU_SYSTEM
-                                  ? "The libvirt QEMU operation failed. Check that python3-libvirt is installed and that "
-                                    "libvirt's own authorization lets this user open qemu:///system (polkit, or membership "
-                                    "of the group that owns /run/libvirt/libvirt-sock). Nothing is run as root for you. "
-                                    "Check that the domain UUID exists"
-                                  : "The libvirt QEMU operation failed. Check that python3-libvirt is installed and the "
-                                    "service user can open qemu:///session. Check that the domain UUID exists",
-                         1);
-        return;
+    rvd_observation obs;
+    if (is_podman(c->kind)) {
+        rvd_observe_podman(c->instance, &obs); /* an integrated container's lifecycle is plain Podman's */
+    } else {
+        rvd_observe_vm(libvirt_uri(c->kind), c->instance, NULL, &obs);
     }
-    put(out, "{\"type\":\"completed\",\"operation\":\"inspect\",\"containerId\":\"%s\",\"state\":\"%s\"}", c->instance,
-        state);
+    if (obs.reply == RVD_OBS_UNAVAILABLE) {
+        put(out, "{\"type\":\"unavailable\",\"reason\":");
+        put_string(out, obs.reason);
+        put(out, "}");
+    } else if (obs.reply == RVD_OBS_FAILED) {
+        lifecycle_failed(out, obs.reason, obs.code);
+    } else {
+        put(out, "{\"type\":\"completed\",\"operation\":\"inspect\",\"containerId\":\"%s\",\"state\":\"%s\"}",
+            c->instance, obs.state);
+    }
 }
 
 /* compartment-VERB ID [RUNTIME [EXECUTION]]: the Kotlin checks, in its order, then inspect; the verbs that act are J4c. */
@@ -751,11 +712,7 @@ static int compartment_lifecycle(const char *command, int protocol, output *out)
         return RVD_COMPAT_NOT_PORTED;
     }
     if (strcmp(verb, "inspect") == 0) {
-        if (vm) {
-            inspect_vm(c, out);
-        } else {
-            inspect_podman(c, out);
-        }
+        inspect_compartment(c, out);
         return out->used;
     }
     lifecycle_invalid(out, "Expected compartment-start, compartment-inspect, compartment-stop, compartment-pause, or "
@@ -763,20 +720,517 @@ static int compartment_lifecycle(const char *command, int protocol, output *out)
     return out->used;
 }
 
-/* The compartment- requests Kotlin answered outside the lifecycle checks. */
-static int separate_compartment_request(const char *command)
+/* ----- per-workload reads (Kotlin Main.kt: compartmentCapabilities, forSelectedVm, compartmentEnter, ...) ----- */
+
+/* Splits `text` on single spaces like Kotlin's split(' ', limit). Returns the field count. */
+static size_t split_fields(const char *text, char fields[][232], size_t limit)
 {
-    static const char *const words[] = {"compartment-display", "compartment-console", "compartment-memory-plan",
-                                        "compartment-memory-apply", "compartment-cpu-plan", "compartment-cpu-apply",
-                                        "compartment-resource-observations", "compartment-execution-current",
-                                        "compartment-distrobox", "compartment-enter", "compartment-vm-config",
-                                        "compartment-capabilities"};
-    for (size_t i = 0; i < sizeof words / sizeof words[0]; i++) {
-        if (word_is(command, words[i])) {
+    size_t n = 0;
+    const char *rest = text;
+    while (n < limit) {
+        const char *next = n + 1 < limit ? strchr(rest, ' ') : NULL;
+        size_t length = next ? (size_t)(next - rest) : strlen(rest);
+        if (length >= 232) {
+            length = 231;
+        }
+        memcpy(fields[n], rest, length);
+        fields[n][length] = '\0';
+        n++;
+        if (next == NULL) {
+            break;
+        }
+        rest = next + 1;
+    }
+    return n;
+}
+
+/* The words after the request name, as Kotlin's substringAfter(' '). */
+static const char *arguments_of(const char *command)
+{
+    const char *space = strchr(command, ' ');
+    return space ? space + 1 : command;
+}
+
+static int compartment_id_text(const char *text)
+{
+    size_t length = strlen(text);
+    if (length < 1 || length > 64 || text[0] < 'a' || text[0] > 'z') {
+        return 0;
+    }
+    for (const char *p = text; *p; p++) {
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '-')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void unavailable_reply(output *out, const char *reason)
+{
+    put(out, "{\"type\":\"unavailable\",\"reason\":");
+    put_string(out, reason);
+    put(out, "}");
+}
+
+typedef struct {
+    const rvd_compartment *c;
+    const char *refusal;          /* the Unavailable reason, when there is no report */
+    rvd_observation obs;
+    int separate_kernel;          /* effective */
+    rvd_residuals residual;       /* effective */
+    const char *unavailable;      /* runtimeUnavailableReason */
+} capability_report;
+
+static void put_guarantees_from(output *out, const int *items, size_t count)
+{
+    put(out, "[");
+    for (size_t i = 0; i < count; i++) {
+        put(out, "%s\"%s\"", i ? "," : "", rvd_guarantee_name(items[i]));
+    }
+    put(out, "]");
+}
+
+static void put_residuals(output *out, const rvd_residuals *set)
+{
+    put(out, "[");
+    for (int i = 0; i < set->count; i++) {
+        put(out, "%s\"%s\"", i ? "," : "", rvd_residual_name(set->items[i]));
+    }
+    put(out, "]");
+}
+
+/* The Kotlin compartmentCapabilities for "ID INSTANCE [EXECUTION]". */
+static void capabilities_for(const char *arguments, int protocol, capability_report *r)
+{
+    memset(r, 0, sizeof *r);
+    char fields[3][232];
+    size_t n = split_fields(arguments, fields, 3);
+    r->c = rvd_inventory_find(fields[0], protocol);
+    if (r->c == NULL) {
+        r->refusal = "Unknown compartment ID";
+        return;
+    }
+    if (n < 2 || strcmp(fields[1], r->c->instance) != 0) {
+        r->refusal = "The selected workload differs from the enrolled runtime. Refresh the compartment list.";
+        return;
+    }
+    int vm = !is_podman(r->c->kind);
+    const char *expected = n > 2 ? fields[2] : NULL;
+    if (expected != NULL && (!vm || !full_container_id(expected))) {
+        r->refusal = RVD_EXECUTION_CHANGED;
+        return;
+    }
+    observe(r->c, expected, &r->obs);
+    const char *execution = r->obs.observed && r->obs.execution[0] ? r->obs.execution : NULL;
+    if (expected != NULL && (execution == NULL || strcmp(execution, expected) != 0)) {
+        r->refusal = RVD_EXECUTION_CHANGED;
+        return;
+    }
+    if (!vm) {
+        rvd_residuals_add(&r->residual, RVD_SHARED_HOST_KERNEL);
+    }
+    if (r->obs.observed && (!vm || execution != NULL)) {
+        r->separate_kernel = r->obs.separate_kernel;
+        for (int i = 0; i < r->obs.residual.count; i++) {
+            rvd_residuals_add(&r->residual, r->obs.residual.items[i]);
+        }
+    }
+    if (r->obs.reply != RVD_OBS_COMPLETED) {
+        r->unavailable = r->obs.reason;
+    } else if (vm && r->obs.domain_id > 0 && execution == NULL) {
+        r->unavailable = RVD_EXECUTION_CHANGED;
+    }
+}
+
+static int guarantee_required(const rvd_compartment *c, int guarantee)
+{
+    for (size_t i = 0; i < c->guarantee_count; i++) {
+        if (c->guarantees[i] == guarantee) {
             return 1;
         }
     }
-    return strcmp(command, "compartment-statuses") == 0;
+    return 0;
+}
+
+static int compartment_capabilities(const char *command, int protocol, output *out)
+{
+    capability_report r;
+    capabilities_for(arguments_of(command), protocol, &r);
+    if (r.refusal != NULL) {
+        unavailable_reply(out, r.refusal);
+        return out->used;
+    }
+    const rvd_compartment *c = r.c;
+    put(out, "{\"type\":\"report\",\"compartmentId\":\"%s\",\"capabilities\":{\"runtime\":{\"backend\":\"%s\","
+             "\"instanceId\":\"%s\"},\"effectiveGuarantees\":%s,\"residualAuthority\":",
+        c->id, rvd_kind_name(c->kind), c->instance, r.separate_kernel ? "[\"SEPARATE_KERNEL\"]" : "[]");
+    put_residuals(out, &r.residual);
+    put(out, "},\"requiredGuarantees\":");
+    put_guarantees_from(out, c->guarantees, c->guarantee_count);
+    int unmet[RVD_GUARANTEES];
+    size_t unmet_count = 0;
+    for (size_t i = 0; i < c->guarantee_count; i++) {
+        if (!(c->guarantees[i] == 0 && r.separate_kernel)) {
+            unmet[unmet_count++] = c->guarantees[i];
+        }
+    }
+    put(out, ",\"unmetGuarantees\":");
+    put_guarantees_from(out, unmet, unmet_count);
+    put(out, ",\"runtimeState\":");
+    put_nullable(out, r.obs.observed, r.obs.state);
+    put(out, ",\"runtimeUnavailableReason\":");
+    put_nullable(out, r.unavailable != NULL, r.unavailable);
+    put(out, ",\"plannedGuarantees\":%s,\"plannedResidualAuthority\":",
+        r.obs.observed && r.obs.planned_separate_kernel ? "[\"SEPARATE_KERNEL\"]" : "[]");
+    if (r.obs.observed) {
+        put_residuals(out, &r.obs.planned_residual);
+    } else {
+        put(out, "[]");
+    }
+    put(out, ",\"executionId\":");
+    put_nullable(out, r.obs.observed && r.obs.execution[0], r.obs.execution);
+    put(out, "}");
+    return out->used;
+}
+
+/* desktop-isolation ID INSTANCE: the Kotlin isolationPanel over the capability report. */
+static int desktop_isolation(const char *id, const char *instance, int protocol, output *out)
+{
+    char arguments[464];
+    snprintf(arguments, sizeof arguments, "%s %s", id, instance);
+    capability_report r;
+    capabilities_for(arguments, protocol, &r);
+    if (r.refusal != NULL) {
+        unavailable_reply(out, r.refusal);
+        return out->used;
+    }
+    const rvd_compartment *c = r.c;
+    int observed = r.obs.observed && r.unavailable == NULL;
+    put(out, "{\"type\":\"panel\",\"compartmentId\":\"%s\",\"kind\":\"%s\",\"runtimeState\":", c->id, rvd_kind_name(c->kind));
+    put_nullable(out, r.obs.observed, r.obs.state);
+    put(out, ",\"claims\":[");
+    int proven_set[RVD_GUARANTEES] = {0};
+    for (int g = 0; g < RVD_GUARANTEES; g++) {
+        int proven = observed && g == 0 && r.separate_kernel;
+        proven_set[g] = proven;
+        int planned = g == 0 && r.obs.observed && r.obs.planned_separate_kernel;
+        char evidence[600];
+        if (proven) {
+            if (r.obs.execution[0]) {
+                snprintf(evidence, sizeof evidence, "Observed on the running instance (execution %.12s)", r.obs.execution);
+            } else {
+                snprintf(evidence, sizeof evidence, "Observed on the running instance");
+            }
+        } else if (planned) {
+            snprintf(evidence, sizeof evidence, "Planned for the next start; not enforced yet");
+        } else if (!observed) {
+            snprintf(evidence, sizeof evidence, "%s", r.unavailable ? r.unavailable : "The workload was not observed");
+        } else {
+            snprintf(evidence, sizeof evidence, "No evidence from the daemon");
+        }
+        put(out, "%s{\"guarantee\":\"%s\",\"required\":%s,\"verdict\":\"%s\",\"evidence\":", g ? "," : "",
+            rvd_guarantee_name(g), guarantee_required(c, g) ? "true" : "false", proven ? "PROVEN" : "NOT_PROVEN");
+        put_string(out, evidence);
+        put(out, "}");
+    }
+    put(out, "],\"residual\":[");
+    const char *separator = "";
+    for (int a = 0; a < RVD_RESIDUALS; a++) {
+        if (rvd_residuals_has(&r.residual, a)) {
+            put(out, "%s{\"authority\":\"%s\",\"planned\":false,\"text\":", separator, rvd_residual_name(a));
+            put_string(out, rvd_residual_text(a));
+            put(out, "}");
+            separator = ",";
+        }
+    }
+    for (int a = 0; r.obs.observed && a < RVD_RESIDUALS; a++) {
+        if (rvd_residuals_has(&r.obs.planned_residual, a) && !rvd_residuals_has(&r.residual, a)) {
+            put(out, "%s{\"authority\":\"%s\",\"planned\":true,\"text\":", separator, rvd_residual_name(a));
+            put_string(out, rvd_residual_text(a));
+            put(out, "}");
+            separator = ",";
+        }
+    }
+    put(out, "],\"unmet\":[");
+    separator = "";
+    for (size_t i = 0; i < c->guarantee_count; i++) {
+        if (!proven_set[c->guarantees[i]]) {
+            put(out, "%s\"%s\"", separator, rvd_guarantee_name(c->guarantees[i]));
+            separator = ",";
+        }
+    }
+    put(out, "],\"note\":\"Only guarantees the daemon observed are marked proven. A guarantee that is not proven is not "
+             "claimed, even if it may hold.\"}");
+    return out->used;
+}
+
+/* The Kotlin forSelectedVm. Returns the compartment, or NULL with the refusal in *refusal. */
+static const rvd_compartment *selected_vm(const char *arguments, int protocol, const char **expected, char fields[3][232],
+                                          const char **refusal)
+{
+    size_t n = split_fields(arguments, fields, 3);
+    const rvd_compartment *c = rvd_inventory_find(fields[0], protocol);
+    *expected = NULL;
+    if (c == NULL) {
+        *refusal = "Unknown compartment ID";
+        return NULL;
+    }
+    if (is_podman(c->kind)) {
+        *refusal = "A VM is required";
+        return NULL;
+    }
+    if (n < 2 || strcmp(fields[1], c->instance) != 0) {
+        *refusal = "The selected VM differs from the enrolled UUID. Refresh the compartment list.";
+        return NULL;
+    }
+    if (n > 2) {
+        if (!full_container_id(fields[2])) {
+            *refusal = RVD_EXECUTION_CHANGED;
+            return NULL;
+        }
+        *expected = fields[2];
+    }
+    return c;
+}
+
+static int vm_config(const char *command, int protocol, output *out)
+{
+    char fields[3][232];
+    const char *expected, *refusal = NULL;
+    const rvd_compartment *c = selected_vm(arguments_of(command), protocol, &expected, fields, &refusal);
+    if (c == NULL) {
+        unavailable_reply(out, refusal);
+        return out->used;
+    }
+    if (expected != NULL) {
+        unavailable_reply(out, "Specify only the selected enrolled VM UUID.");
+        return out->used;
+    }
+    int length = rvd_vm_config(libvirt_uri(c->kind), c->id, c->instance, out->buf, out->capacity);
+    out->used = length;
+    return length;
+}
+
+/* compartment-display and compartment-console: the refusals; a capture is J4d. */
+static int vm_preview(const char *command, int protocol, output *out)
+{
+    char fields[3][232];
+    const char *expected, *refusal = NULL;
+    const rvd_compartment *c = selected_vm(arguments_of(command), protocol, &expected, fields, &refusal);
+    if (c == NULL) {
+        unavailable_reply(out, refusal);
+        return out->used;
+    }
+    char execution[65];
+    int domain_id;
+    rvd_vm_execution(libvirt_uri(c->kind), c->instance, execution, &domain_id);
+    if (execution[0] == '\0') {
+        unavailable_reply(out, "Could not verify the active VM execution. Refresh its status.");
+        return out->used;
+    }
+    if (expected != NULL && strcmp(expected, execution) != 0) {
+        unavailable_reply(out, RVD_EXECUTION_CHANGED);
+        return out->used;
+    }
+    return RVD_COMPAT_NOT_PORTED;
+}
+
+static int execution_current(const char *command, int protocol, output *out)
+{
+    char fields[3][232];
+    const char *expected, *refusal = NULL;
+    const rvd_compartment *c = selected_vm(arguments_of(command), protocol, &expected, fields, &refusal);
+    int current = 0;
+    if (c != NULL && expected != NULL) {
+        char execution[65];
+        int domain_id;
+        rvd_vm_execution(libvirt_uri(c->kind), c->instance, execution, &domain_id);
+        current = execution[0] != '\0' && strcmp(execution, expected) == 0 &&
+                  rvd_inventory_find(c->id, protocol) == c;
+    }
+    put(out, current ? "current" : "unavailable");
+    return out->used;
+}
+
+static int distrobox_name(const char *name)
+{
+    size_t length = strlen(name);
+    if (length < 1 || length > 64 || !((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z') ||
+                                       (name[0] >= '0' && name[0] <= '9'))) {
+        return 0;
+    }
+    for (const char *p = name; *p; p++) {
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '_' ||
+              *p == '.' || *p == '-')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int enter(const char *command, int protocol, output *out)
+{
+    char fields[3][232];
+    /* Kotlin split on every space and wanted exactly two words */
+    size_t n = split_fields(arguments_of(command), fields, 3);
+    if (n != 2) {
+        unavailable_reply(out, "Specify a compartment ID and its runtime ID");
+        return out->used;
+    }
+    const rvd_compartment *c = rvd_inventory_find(fields[0], protocol);
+    if (c == NULL) {
+        unavailable_reply(out, "Unknown compartment ID");
+        return out->used;
+    }
+    if (strcmp(fields[1], c->instance) != 0) {
+        unavailable_reply(out, "The selected workload differs from the enrolled runtime. Refresh the compartment list.");
+        return out->used;
+    }
+    char reason[700];
+    if (!is_podman(c->kind)) {
+        snprintf(reason, sizeof reason, "%s has no terminal. A virtual machine has a console and a display instead.", c->name);
+        unavailable_reply(out, reason);
+        return out->used;
+    }
+    rvd_box_facts facts;
+    if (rvd_inspect_box(c->instance, &facts) != 0) {
+        snprintf(reason, sizeof reason, "Podman cannot find %s. It may have been deleted outside this window.", c->name);
+        unavailable_reply(out, reason);
+        return out->used;
+    }
+    char found[4200];
+    const char *distrobox = rvd_find_distrobox(found, sizeof found);
+    if (facts.distrobox && distrobox != NULL && distrobox_name(facts.name)) {
+        put(out, "{\"type\":\"command\",\"argv\":[");
+        put_string(out, distrobox);
+        put(out, ",\"enter\",\"--name\",\"%s\"],\"via\":\"distrobox\"}", facts.name);
+        return out->used;
+    }
+    if (strcmp(facts.state, "running") != 0) {
+        snprintf(reason, sizeof reason, "%s is not running. Start it to open a terminal.", c->name);
+        unavailable_reply(out, reason);
+        return out->used;
+    }
+    put(out, "{\"type\":\"command\",\"argv\":[\"/usr/bin/podman\",\"exec\",\"-it\",\"--\",\"%s\",\"sh\",\"-c\","
+             "\"command -v bash >/dev/null 2>&1 && exec bash -l || exec sh\"],\"via\":\"podman\"}",
+        c->instance);
+    return out->used;
+}
+
+/* compartment-distrobox: the refusals; the operations are J4d. */
+static int distrobox(const char *command, int protocol, output *out)
+{
+    char fields[5][232];
+    size_t n = split_fields(arguments_of(command), fields, 5);
+    if (n < 3 || n > 4) {
+        unavailable_reply(out, "Specify an enrolled Distrobox ID, runtime ID and operation.");
+        return out->used;
+    }
+    const rvd_compartment *c = rvd_inventory_find(fields[0], protocol);
+    if (c == NULL) {
+        unavailable_reply(out, "Unknown compartment ID");
+        return out->used;
+    }
+    if (strcmp(fields[1], c->instance) != 0) {
+        unavailable_reply(out, "The selected workload changed. Refresh the compartment list.");
+        return out->used;
+    }
+    char found[4200];
+    if (c->kind != RVD_KIND_INTEGRATED_CONTAINER || rvd_find_distrobox(found, sizeof found) == NULL) {
+        unavailable_reply(out, "This workload is not managed by rootless Distrobox here.");
+        return out->used;
+    }
+    return RVD_COMPAT_NOT_PORTED;
+}
+
+static void rejected(output *out, const char *reason)
+{
+    put(out, "{\"type\":\"rejected\",\"reason\":\"%s\"}", reason);
+}
+
+/* compartment-resource-observations ID: the refusals; the cgroup readings come with J4c's resource work. */
+static int resource_observations(const char *command, int protocol, output *out)
+{
+    char fields[3][232];
+    size_t n = split_fields(command, fields, 3);
+    const rvd_compartment *c = NULL;
+    if (n == 2 && strcmp(fields[0], "compartment-resource-observations") == 0 && compartment_id_text(fields[1])) {
+        c = rvd_inventory_find(fields[1], protocol);
+    }
+    if (c == NULL) {
+        unavailable_reply(out, "COMPARTMENT_NOT_VISIBLE");
+        return out->used;
+    }
+    if (c->kind != RVD_KIND_ROOTLESS_PODMAN) {
+        unavailable_reply(out, "BACKEND_NOT_SUPPORTED");
+        return out->used;
+    }
+    rvd_observation obs;
+    rvd_observe_podman(c->instance, &obs);
+    if (!obs.observed || obs.execution[0] == '\0') {
+        unavailable_reply(out, "EXECUTION_BINDING_UNVERIFIED");
+        return out->used;
+    }
+    return RVD_COMPAT_NOT_PORTED;
+}
+
+/* compartment-cpu-plan/-apply and compartment-memory-plan/-apply: parsing and the refusals before any reading. */
+static int persistent_plan(const char *command, int protocol, int memory, output *out)
+{
+    const char *plan = memory ? "compartment-memory-plan" : "compartment-cpu-plan";
+    const char *apply = memory ? "compartment-memory-apply" : "compartment-cpu-apply";
+    const char *confirmation = memory ? "CONFIRM_PERSISTENT_MEMORY_INCREASE" : "CONFIRM_PERSISTENT_CPU_SHARES";
+    char fields[6][232];
+    size_t n = split_fields(command, fields, 6);
+    int valid = (n == 3 || n == 5) && compartment_id_text(fields[1]);
+    long long amount = 0;
+    if (valid) {
+        char *end;
+        amount = strtoll(fields[2], &end, 10);
+        char canonical[32];
+        snprintf(canonical, sizeof canonical, "%lld", amount);
+        valid = *end == '\0' && strcmp(canonical, fields[2]) == 0;
+        if (memory) {
+            valid = valid && amount >= 64 && amount <= 65536;
+        } else {
+            valid = valid && (amount == 128 || amount == 256 || amount == 512 || amount == 1024 || amount == 2048 ||
+                              amount == 4096);
+        }
+    }
+    int applying = 0;
+    if (valid) {
+        if (strcmp(fields[0], plan) == 0 && n == 3) {
+            applying = 0;
+        } else if (strcmp(fields[0], apply) == 0 && n == 5 && strlen(fields[3]) == 32 &&
+                   strspn(fields[3], "0123456789abcdef") == 32 && strcmp(fields[4], confirmation) == 0) {
+            applying = 1;
+        } else {
+            valid = 0;
+        }
+    }
+    if (!valid) {
+        rejected(out, "INVALID_REQUEST");
+        return out->used;
+    }
+    const rvd_compartment *c = rvd_inventory_find(fields[1], protocol);
+    if (c == NULL) {
+        rejected(out, "COMPARTMENT_NOT_VISIBLE");
+        return out->used;
+    }
+    if (c->kind != RVD_KIND_ROOTLESS_PODMAN) {
+        rejected(out, "BACKEND_NOT_SUPPORTED");
+        return out->used;
+    }
+    if (applying) {
+        return RVD_COMPAT_NOT_PORTED;
+    }
+    rvd_observation obs;
+    rvd_observe_podman(c->instance, &obs);
+    if (!obs.observed || obs.execution[0] == '\0') {
+        rejected(out, memory ? "EXECUTION_OR_FINITE_LIMITS_UNVERIFIED" : "EXECUTION_UNVERIFIED");
+        return out->used;
+    }
+    return RVD_COMPAT_NOT_PORTED;
 }
 
 /* ----- the table ----- */
@@ -825,7 +1279,9 @@ int rvd_compat_answers(const char *command)
     if (strcmp(command, "daemon-capabilities") == 0 || strcmp(command, "managed-container") == 0 ||
         strcmp(command, "compartments") == 0 || strcmp(command, "reload-inventory") == 0 ||
         strcmp(command, "compartment-statuses") == 0 || word_is(command, "compartment-inspect") ||
-        word_is(command, "resource-policy-preview")) {
+        word_is(command, "resource-policy-preview") || starts_with(command, "compartment-capabilities ") ||
+        starts_with(command, "compartment-vm-config ") || starts_with(command, "compartment-enter ") ||
+        starts_with(command, "compartment-execution-current ")) {
         return 1;
     }
     /* desktop-snapshot is ported with the inventory; the other desktop requests answer here, if only with a refusal */
@@ -860,7 +1316,35 @@ int rvd_compat_reply(const char *command, int protocol, char *buf, size_t capaci
     if (strcmp(command, "compartment-statuses") == 0) {
         return statuses(protocol, &out);
     }
-    if (starts_with(command, "compartment-") && !separate_compartment_request(command)) {
+    if (word_is(command, "compartment-memory-plan") || word_is(command, "compartment-memory-apply")) {
+        return persistent_plan(command, protocol, 1, &out);
+    }
+    if (word_is(command, "compartment-cpu-plan") || word_is(command, "compartment-cpu-apply")) {
+        return persistent_plan(command, protocol, 0, &out);
+    }
+    if (word_is(command, "compartment-resource-observations")) {
+        return resource_observations(command, protocol, &out);
+    }
+    /* The rest needed their arguments: without a space Kotlin read the request as a lifecycle verb. */
+    if (starts_with(command, "compartment-display ") || starts_with(command, "compartment-console ")) {
+        return vm_preview(command, protocol, &out);
+    }
+    if (starts_with(command, "compartment-execution-current ")) {
+        return execution_current(command, protocol, &out);
+    }
+    if (starts_with(command, "compartment-distrobox ")) {
+        return distrobox(command, protocol, &out);
+    }
+    if (starts_with(command, "compartment-enter ")) {
+        return enter(command, protocol, &out);
+    }
+    if (starts_with(command, "compartment-vm-config ")) {
+        return vm_config(command, protocol, &out);
+    }
+    if (starts_with(command, "compartment-capabilities ")) {
+        return compartment_capabilities(command, protocol, &out);
+    }
+    if (starts_with(command, "compartment-") && strcmp(command, "compartment-statuses") != 0) {
         return compartment_lifecycle(command, protocol, &out);
     }
     if (exact_read(command) || starts_with(command, "compartment-")) {
