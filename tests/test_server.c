@@ -88,7 +88,7 @@ int main(void)
     expect(path, "@proto=2 daemon-capabilities", kinds);
     expect(path, "@proto=9 daemon-capabilities", "{\"type\":\"invalid\",\"reason\":\"Malformed client declaration\"}");
     expect(path, "compartments", "[]");
-    expect(path, "compartment-statuses", "{\"error\":\"This command is not available in the native runtime yet.\"}");
+    expect(path, "host-capabilities", "{\"error\":\"This command is not available in the native runtime yet.\"}");
 
     expect(path, "compartment-start abc", "{\"error\":\"This caller is not allowed to do that.\"}");
 
