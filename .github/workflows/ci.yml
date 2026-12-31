@@ -71,7 +71,7 @@ jobs:
           mkdir -m 700 -p "$XDG_RUNTIME_DIR/rainbow-virtd" "$RUNNER_TEMP/inventory" out
           conformance/setup-fixture.sh out/vars.json "$RUNNER_TEMP/inventory/compartments.json" 2>/dev/null
           python3="$(readlink -f "$(command -v python3)")"
-          printf 'shell %s /user.slice/user-%s.slice/user@%s.service/rvd-conformance.slice/\n' "$python3" "$uid" "$uid" > trust.conf
+          printf 'shell %s /user.slice/user-%s.slice/user@%s.service/rvdconformance.slice/\n' "$python3" "$uid" "$uid" > trust.conf
           sudo install -D -o root -g root -m 0644 trust.conf /etc/rainbow-virt-daemon/trust.conf
           sock="$XDG_RUNTIME_DIR/rainbow-virtd/agent.sock"
           # A daemon running as the user cannot read the program of a caller that is not dumpable: the kernel allows
