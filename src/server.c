@@ -473,6 +473,10 @@ static int write_output(connection *c)
 
 static void set_deadline(connection *c)
 {
+    if (c->pending) {
+        c->deadline_ms = INT64_MAX; /* the worker's provider calls carry their own time limits */
+        return;
+    }
     int waiting_between_frames = c->mode == MODE_FRAMED && c->in_used == 0 && c->out_used == 0;
     if (waiting_between_frames && c->subscribed) {
         c->deadline_ms = INT64_MAX; /* a subscriber waits for events as long as it likes */
