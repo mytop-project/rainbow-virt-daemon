@@ -2,6 +2,7 @@
 
 #include "rvd_server.h"
 
+#include "rvd_audit.h"
 #include "rvd_caller.h"
 #include "rvd_events.h"
 #include "rvd_policy.h"
@@ -123,6 +124,7 @@ static void audit(rvd_decision decision, const connection *c, const char *comman
     if (rvd_audit_line(decision, &c->caller, c->klass, command, line, sizeof line) > 0) {
         fprintf(stderr, "rainbow-virt-daemon: %s\n", line);
     }
+    rvd_audit_decision(decision, &c->caller, c->klass, command);
 }
 
 /* ----- line mode (protocols 1 and 2): one request, one reply, then the connection closes ----- */

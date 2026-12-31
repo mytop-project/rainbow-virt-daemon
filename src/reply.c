@@ -1,6 +1,11 @@
 #include "rvd_reply.h"
 #include "rvd_policy.h"
 #include "rvd_libvirt.h"
+#include "rvd_audit.h"
+#include "rvd_jobs.h"
+
+#include <stdint.h>
+#include <stdlib.h>
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -27,6 +32,119 @@ static void append(output *out, const char *format, ...)
 }
 
 static void hello(output *out, rvd_class klass);
+
+/* The words after the operation name, for operations that take any; set by rvd_reply for the render it calls. */
+static const char *arguments = "";
+
+/* Lets a module render straight into the reply. */
+static void append_rendered(output *out, int (*render)(char *, size_t))
+{
+    if (out->used < 0) {
+        return;
+    }
+    int n = render(out->buf + out->used, out->capacity - (size_t)out->used);
+    out->used = n < 0 ? -1 : out->used + n;
+}
+
+/* Parses an unsigned number that fills the whole word. Returns 0 and sets *value, or -1. */
+static int number_arg(const char *text, size_t length, uint64_t *value)
+{
+    if (length == 0 || length > 19) {
+        return -1;
+    }
+    uint64_t v = 0;
+    for (size_t i = 0; i < length; i++) {
+        if (text[i] < '0' || text[i] > '9') {
+            return -1;
+        }
+        v = v * 10 + (uint64_t)(text[i] - '0');
+    }
+    *value = v;
+    return 0;
+}
+
+static void error_text(output *out, const char *reason)
+{
+    append(out, "{\"error\":\"%s\"}", reason);
+}
+
+static void jobs(output *out, rvd_class klass)
+{
+    (void)klass;
+    if (out->used < 0) {
+        return;
+    }
+    int n = rvd_jobs_render(0, out->buf + out->used, out->capacity - (size_t)out->used);
+    out->used = n < 0 ? -1 : out->used + n;
+}
+
+static void job_get(output *out, rvd_class klass)
+{
+    (void)klass;
+    uint64_t id;
+    if (number_arg(arguments, strlen(arguments), &id) != 0 || id == 0) {
+        error_text(out, "Use job-get JOB_ID.");
+        return;
+    }
+    int n = rvd_jobs_render(id, out->buf + out->used, out->capacity - (size_t)out->used);
+    if (n < 0) {
+        error_text(out, "There is no such job.");
+        return;
+    }
+    out->used += n;
+}
+
+static void job_cancel(output *out, rvd_class klass)
+{
+    (void)klass;
+    uint64_t id;
+    if (number_arg(arguments, strlen(arguments), &id) != 0 || id == 0) {
+        error_text(out, "Use job-cancel JOB_ID.");
+        return;
+    }
+    int result = rvd_job_cancel(id);
+    if (result == -1) {
+        error_text(out, "There is no such running job.");
+    } else if (result == -2) {
+        error_text(out, "This job cannot be stopped safely.");
+    } else {
+        append(out, "{\"cancelAsked\":true,\"job\":%llu}", (unsigned long long)id);
+    }
+}
+
+static void audit(output *out, rvd_class klass)
+{
+    (void)klass;
+    uint64_t since = 0;
+    uint64_t limit = 100;
+    const char *space = strchr(arguments, ' ');
+    size_t first = space ? (size_t)(space - arguments) : strlen(arguments);
+    if ((first > 0 && number_arg(arguments, first, &since) != 0) ||
+        (space && number_arg(space + 1, strlen(space + 1), &limit) != 0) || limit == 0 || limit > 1000) {
+        error_text(out, "Use audit [SINCE [LIMIT]] with LIMIT from 1 to 1000.");
+        return;
+    }
+    if (out->used < 0) {
+        return;
+    }
+    int n = rvd_audit_read(since, (size_t)limit, out->buf + out->used, out->capacity - (size_t)out->used);
+    if (n < 0) {
+        error_text(out, "The audit log is not available.");
+        return;
+    }
+    out->used += n;
+}
+
+static void audit_verify(output *out, rvd_class klass)
+{
+    (void)klass;
+    int before = out->used;
+    append_rendered(out, rvd_audit_verify);
+    if (out->used < 0) {
+        out->used = before;
+        error_text(out, "The audit log is not available.");
+    }
+}
 
 static void kinds(output *out, rvd_class klass)
 {
@@ -81,13 +199,36 @@ static void subscribe_line(output *out, rvd_class klass)
 static const struct {
     const char *name;
     void (*render)(output *, rvd_class);
+    int takes_arguments;
 } operations[] = {
-    {"daemon-capabilities", kinds},
-    {"hello", hello},
-    {"libvirt-connections", connections},
-    {"provider-capabilities", providers},
-    {"subscribe", subscribe_line},
+    {"audit", audit, 1},
+    {"audit-verify", audit_verify, 0},
+    {"daemon-capabilities", kinds, 0},
+    {"hello", hello, 0},
+    {"job-cancel", job_cancel, 1},
+    {"job-get", job_get, 1},
+    {"jobs", jobs, 0},
+    {"libvirt-connections", connections, 0},
+    {"provider-capabilities", providers, 0},
+    {"subscribe", subscribe_line, 1},
 };
+
+/* The operation `command` names, or -1. A word after an operation that takes none makes it no operation at all. */
+static int find_operation(const char *command, const char **rest)
+{
+    const char *space = strchr(command, ' ');
+    size_t length = space ? (size_t)(space - command) : strlen(command);
+    for (size_t i = 0; i < sizeof operations / sizeof operations[0]; ++i) {
+        if (strlen(operations[i].name) == length && strncmp(command, operations[i].name, length) == 0) {
+            if (space && !operations[i].takes_arguments) {
+                return -1;
+            }
+            *rest = space ? space + 1 : "";
+            return (int)i;
+        }
+    }
+    return -1;
+}
 
 static void hello(output *out, rvd_class klass)
 {
@@ -108,22 +249,20 @@ static void hello(output *out, rvd_class klass)
 
 int rvd_operation_known(const char *command)
 {
-    for (size_t i = 0; i < sizeof operations / sizeof operations[0]; ++i) {
-        if (strcmp(command, operations[i].name) == 0) {
-            return 1;
-        }
-    }
-    return 0;
+    const char *rest;
+    return find_operation(command, &rest) >= 0;
 }
 
 int rvd_reply(const rvd_request *request, rvd_class klass, char *buf, size_t capacity)
 {
     output out = {buf, capacity, 0};
-    for (size_t i = 0; i < sizeof operations / sizeof operations[0]; ++i) {
-        if (strcmp(request->command, operations[i].name) == 0) {
-            operations[i].render(&out, klass);
-            return out.used;
-        }
+    const char *rest = "";
+    int index = find_operation(request->command, &rest);
+    if (index >= 0) {
+        arguments = rest;
+        operations[index].render(&out, klass);
+        arguments = "";
+        return out.used;
     }
     append(&out, "{\"error\":\"" RVD_UNSUPPORTED "\"}");
     return out.used;

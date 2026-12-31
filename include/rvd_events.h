@@ -14,6 +14,7 @@ typedef enum {
     RVD_EV_DOMAIN_REBOOT,
     RVD_EV_DEVICE_ADDED,
     RVD_EV_DEVICE_REMOVED,
+    RVD_EV_JOB,             /* a job started, moved on or ended (trusted callers only) */
 } rvd_event_kind;
 
 typedef struct {
@@ -25,7 +26,11 @@ typedef struct {
     char state[24];         /* lifecycle word, "connected" / "disconnected", or empty */
     int detail;             /* libvirt's numeric detail for lifecycle events, else 0 */
     char device[64];        /* device alias for device events, else empty */
-    char reason[160];       /* plain words for a disconnect, else empty */
+    char reason[160];       /* plain words for a disconnect or a failed job, else empty */
+    uint64_t job;           /* job events: the job id */
+    int progress;           /* job events: percent, or -1 when unknown */
+    char step[96];          /* job events: what the job does now */
+    char target[64];        /* job events: what it acts on */
 } rvd_event;
 
 /* Creates the wake-up pipe. Returns its read end (non-blocking), or -1. Safe to call once. */

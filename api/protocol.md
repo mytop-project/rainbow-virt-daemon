@@ -170,3 +170,35 @@ Events (one JSON object per frame):
 
 Which environments a caller sees will narrow to the enrolled ones when the inventory moves to this daemon (job J4b);
 until then every domain on the open connections is reported.
+
+## Jobs and the audit log (native runtime, job J3 of tracker #1037)
+
+Both are for trusted (shell) callers only; any other caller is refused (`PERMISSION_DENIED`).
+
+### Jobs
+
+Anything that takes longer than a moment runs as a job the daemon owns, so it outlives the program that asked for it.
+
+- `jobs`: `{"jobs": [JOB, ...]}`, newest first. `job-get ID`: one `JOB`. `job-cancel ID`: `{"cancelAsked": true, "job": ID}`,
+  or an error when there is no such running job or it cannot be stopped safely; the job then reports its own end.
+- `JOB` is `{"id", "title", "target", "state", "progress", "step", "cancellable", "cancelAsked", "started", "updated",
+  "reason", "result"}`. `state` is `running`, `succeeded`, `failed` or `cancelled`; `progress` 0 to 100 or -1 when it
+  cannot be measured; `started` and `updated` are Unix seconds; `result` a JSON object or null.
+- Every change is pushed to subscribers as `{"event": "job", "seq", "job", "title", "target", "state", "progress", "step",
+  "reason"}` (trusted subscribers only). At most 64 jobs are kept; finished ones are forgotten oldest first. Jobs live in
+  memory, so a daemon restart forgets finished ones.
+
+### Audit log
+
+One JSON line per policy decision in `--audit FILE` (default `$XDG_STATE_HOME/rainbow-virtd/audit.log`, else
+`~/.local/state/rainbow-virtd/audit.log`; owner-only, refused when anyone else can read or write it):
+
+`{"seq", "time", "decision", "uid", "pid", "class", "exe", "command", "prev", "hash"}`, where `command` is the first word of
+the request, `prev` the previous record's hash and `hash` the SHA-256 of the record up to (not including) `,"hash"`. The
+first record of a new log has a `prev` of 64 zeros. Past 16 MiB the file becomes `FILE.1` (one kept) and the chain goes on.
+A log whose last record does not verify at start is kept as `FILE.broken` and a new chain begins with a
+`{"event": "chain-restart", "reason"}` record.
+
+- `audit [SINCE [LIMIT]]`: `{"records": [RECORD, ...], "next": N}`, records numbered above SINCE, at most LIMIT (1 to
+  1000, default 100). Continue with `audit N`.
+- `audit-verify`: `{"ok": true, "records": N}` or `{"ok": false, "records": N, "brokenAt": SEQ, "reason": "..."}`.

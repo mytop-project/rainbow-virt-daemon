@@ -107,7 +107,8 @@ def concurrency_checks(path):
 
 def run_listening(directory):
     path = directory + "/agent.sock"
-    with subprocess.Popen([DAEMON, "--listen", path, "--trust", directory + "/none.conf", "--no-libvirt"], stderr=subprocess.PIPE) as daemon:
+    with subprocess.Popen([DAEMON, "--listen", path, "--trust", directory + "/none.conf", "--no-libvirt",
+                           "--audit", directory + "/audit.log"], stderr=subprocess.PIPE) as daemon:
         try:
             framed_checks(path)
             concurrency_checks(path)
@@ -128,7 +129,8 @@ def run_activated(directory):
         os.environ["LISTEN_PID"] = str(os.getpid())
         os.environ["LISTEN_FDS"] = "1"
 
-    with subprocess.Popen([DAEMON, "--socket-activated", "--idle-exit", "1", "--trust", directory + "/none.conf", "--no-libvirt"],
+    with subprocess.Popen([DAEMON, "--socket-activated", "--idle-exit", "1", "--trust", directory + "/none.conf", "--no-libvirt",
+                           "--audit", directory + "/audit.log"],
                           preexec_fn=hand_over, pass_fds=(), close_fds=False, stderr=subprocess.PIPE) as daemon:
         assert line(path, "daemon-capabilities")["protocol"] == 2
         # With no connection for one second the daemon exits by itself; the service manager keeps the socket.

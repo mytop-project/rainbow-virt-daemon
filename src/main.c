@@ -1,3 +1,4 @@
+#include "rvd_audit.h"
 #include "rvd_caller.h"
 #include "rvd_events.h"
 #include "rvd_libvirt.h"
@@ -12,7 +13,7 @@
 static int usage(void)
 {
     fprintf(stderr, "Usage: rainbow-virt-daemon (--listen SOCKET_PATH | --socket-activated) [--idle-exit SECONDS] "
-                    "[--trust FILE] [--libvirt URI]... [--no-libvirt]\n");
+                    "[--trust FILE] [--audit FILE] [--libvirt URI]... [--no-libvirt]\n");
     return 2;
 }
 
@@ -24,6 +25,7 @@ int main(int argc, char **argv)
     const char *uris[RVD_LIBVIRT_MAX];
     size_t uri_count = 0;
     int no_libvirt = 0;
+    const char *audit_path = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--listen") == 0 && i + 1 < argc) {
             options.path = argv[++i];
@@ -45,6 +47,8 @@ int main(int argc, char **argv)
                 return 2;
             }
             uri_count++;
+        } else if (strcmp(argv[i], "--audit") == 0 && i + 1 < argc) {
+            audit_path = argv[++i];
         } else if (strcmp(argv[i], "--no-libvirt") == 0) {
             no_libvirt = 1;
         } else {
@@ -72,6 +76,14 @@ int main(int argc, char **argv)
     if (no_libvirt && uri_count > 0) {
         return usage();
     }
+    char default_audit[512];
+    if (audit_path == NULL && rvd_audit_default_path(default_audit, sizeof default_audit) == 0) {
+        audit_path = default_audit;
+    }
+    if (audit_path == NULL || rvd_audit_open(audit_path) != 0) {
+        fprintf(stderr, "rainbow-virt-daemon: the audit log %s cannot be opened; decisions go to standard error only\n",
+                audit_path ? audit_path : "(no state folder)");
+    }
     options.event_fd = rvd_events_init();
     if (!no_libvirt) {
         if (uri_count == 0) {
@@ -84,6 +96,7 @@ int main(int argc, char **argv)
     }
     int served = rvd_serve_with(&options);
     rvd_libvirt_stop();
+    rvd_audit_close();
     if (served != 0) {
         fprintf(stderr, "rainbow-virt-daemon: cannot listen%s%s\n", options.path ? " on " : "",
                 options.path ? options.path : "");

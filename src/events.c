@@ -128,14 +128,33 @@ static const char *kind_word(rvd_event_kind kind)
         return "device-added";
     case RVD_EV_DEVICE_REMOVED:
         return "device-removed";
+    case RVD_EV_JOB:
+        return "job";
     }
     return "unknown";
 }
 
 int rvd_event_json(const rvd_event *event, int full, char *buf, size_t capacity)
 {
-    if (!full && (event->kind == RVD_EV_DEVICE_ADDED || event->kind == RVD_EV_DEVICE_REMOVED)) {
+    if (!full && (event->kind == RVD_EV_DEVICE_ADDED || event->kind == RVD_EV_DEVICE_REMOVED || event->kind == RVD_EV_JOB)) {
         return 0;
+    }
+    if (event->kind == RVD_EV_JOB) {
+        char title[sizeof event->name * 6];
+        char step[sizeof event->step * 6];
+        char target[sizeof event->target * 6];
+        char why[sizeof event->reason * 6];
+        if (rvd_json_escape(event->name, title, sizeof title) < 0 || rvd_json_escape(event->step, step, sizeof step) < 0 ||
+            rvd_json_escape(event->target, target, sizeof target) < 0 ||
+            rvd_json_escape(event->reason, why, sizeof why) < 0) {
+            return -1;
+        }
+        int n = snprintf(buf, capacity,
+                         "{\"event\":\"job\",\"seq\":%llu,\"job\":%llu,\"title\":\"%s\",\"target\":\"%s\",\"state\":\"%s\","
+                         "\"progress\":%d,\"step\":\"%s\",\"reason\":\"%s\"}",
+                         (unsigned long long)event->seq, (unsigned long long)event->job, title, target, event->state,
+                         event->progress, step, why);
+        return n < 0 || (size_t)n >= capacity ? -1 : n;
     }
     char connection[sizeof event->connection * 6];
     char name[sizeof event->name * 6];

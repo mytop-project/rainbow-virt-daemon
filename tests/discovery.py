@@ -54,14 +54,16 @@ def check(path):
     ]:
         assert exchange(path, command) == {"error": codes[code]}
     trusted, providers, action = map(json.loads, subprocess.check_output([sys.argv[2]]).splitlines())
-    assert trusted == dict(hello, callerClass="shell")
+    assert {k: v for k, v in trusted.items() if k != "operations"} == dict(
+        {k: v for k, v in hello.items() if k != "operations"}, callerClass="shell")
+    assert set(trusted["operations"]) == set(hello["operations"]) | {"audit", "audit-verify", "job-cancel", "job-get", "jobs"}
     assert providers == catalog
     assert action == {"error": codes["UNSUPPORTED_OPERATION"]}
 
 
 with tempfile.TemporaryDirectory() as directory:
     path = directory + "/agent.sock"
-    with subprocess.Popen([sys.argv[1], "--listen", path, "--no-libvirt"], stderr=subprocess.PIPE) as daemon:
+    with subprocess.Popen([sys.argv[1], "--listen", path, "--no-libvirt", "--audit", directory + "/audit.log"], stderr=subprocess.PIPE) as daemon:
         try:
             for _ in range(100):
                 try:
@@ -74,4 +76,8 @@ with tempfile.TemporaryDirectory() as directory:
             daemon.terminate()
             audit = daemon.communicate(timeout=2)[1]
         assert b"class=unknown command=hello" in audit
+        records = [json.loads(l) for l in open(directory + "/audit.log")]
+        assert records and records[0]["seq"] == 1 and all(r["seq"] == i + 1 for i, r in enumerate(records))
+        assert {r["command"] for r in records} >= {"hello", "provider-capabilities", "compartment-start"}
+        assert any(r["decision"] == "deny" and r["command"] == "compartment-start" for r in records)
         assert b"class=unknown command=provider-capabilities" in audit
