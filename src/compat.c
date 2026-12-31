@@ -6,6 +6,7 @@
 #include "rvd_lifecycle.h"
 #include "rvd_observe.h"
 #include "rvd_resourceplans.h"
+#include "rvd_clientverbs.h"
 #include "rvd_providers.h"
 
 #include <errno.h>
@@ -1613,7 +1614,7 @@ int rvd_compat_answers(const char *command)
         return 1;
     }
     /* desktop-snapshot is ported with the inventory; the other desktop requests answer here, if only with a refusal */
-    return starts_with(command, "desktop-");
+    return starts_with(command, "desktop-") || rvd_client_verb(command);
 }
 
 static int compat_reply(const char *command, int protocol, char *buf, size_t capacity);
@@ -1637,6 +1638,9 @@ int rvd_compat_reply(const char *command, int protocol, char *buf, size_t capaci
 static int compat_reply(const char *command, int protocol, char *buf, size_t capacity)
 {
     output out = {buf, capacity, 0};
+    if (rvd_client_verb(command)) {
+        return rvd_client_verb_reply(command, buf, capacity);
+    }
     if (strcmp(command, "compartments") == 0) {
         return rvd_inventory_render(rvd_inventory_current(), protocol, buf, capacity);
     }

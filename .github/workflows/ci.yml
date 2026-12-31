@@ -88,6 +88,9 @@ jobs:
           systemd-run --user --scope --quiet --slice=rvdconformance.slice --unit=rvd-conformance-check -- \
             "$python3" -I scripts/conformance.py check "$sock" out/vars.json conformance/kotlin-c3e9cea.json \
             --only-file conformance/ported.txt --not-dumpable --report out/report.json || status=$?
+          # The command-line verbs as daemon operations, on the same workloads and inventory file (tracker #1037, J4c).
+          systemd-run --user --scope --quiet --slice=rvdconformance.slice --unit=rvd-client-verbs -- \
+            "$python3" -I tests/client_verbs.py "$sock" out/vars.json "$RUNNER_TEMP/inventory/compartments.json" || status=$?
           grep -c 'class=shell' out/daemon.log || {
             echo "The checker was never trusted. Trust list, the checker's scope and the daemon's capability:"
             cat trust.conf

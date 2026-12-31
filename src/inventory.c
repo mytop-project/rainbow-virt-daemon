@@ -492,6 +492,287 @@ int rvd_inventory_read(unsigned uid, int require_file, rvd_inventory *out, char 
     return 0;
 }
 
+typedef struct {
+    char *buf;
+    size_t capacity;
+    int used;
+} output;
+static void put(output *out, const char *format, ...);
+static void put_string(output *out, const char *text);
+
+/* ----- editing the file (Kotlin updateInventory) ----- */
+
+static int inventory_path(char *path, size_t size, int *explicit, char *reason, size_t reason_size)
+{
+    const char *configured = getenv("MYTOP_COMPARTMENTS_FILE");
+    *explicit = configured != NULL;
+    if (configured != NULL) {
+        if (strlen(configured) >= size) {
+            say(reason, reason_size, "Use an absolute compartment configuration file path");
+            return -1;
+        }
+        strcpy(path, configured);
+        return 0;
+    }
+    char base[PATH_MAX - 32];
+    if (absolute_env("XDG_CONFIG_HOME", base, sizeof base)) {
+        snprintf(path, size, "%s/mytop/compartments.json", base);
+    } else if (absolute_env("HOME", base, sizeof base)) {
+        snprintf(path, size, "%s/.config/mytop/compartments.json", base);
+    } else {
+        say(reason, reason_size, "Use an absolute compartment configuration file path");
+        return -1;
+    }
+    return 0;
+}
+
+/* Kotlin trustedInventoryDirectory: 1 with the resolved directory, 0 when unprotected (named in bad), -1 when missing. */
+static int trusted_directory(const char *directory, unsigned uid, char *resolved, char *bad, size_t bad_size)
+{
+    int chain = protected_chain(directory, uid, 1, bad, bad_size);
+    if (chain == 1 && realpath(directory, resolved) == NULL) {
+        return errno == ENOENT ? -1 : 0;
+    }
+    if (chain == 1) {
+        chain = protected_chain(resolved, uid, 0, bad, bad_size);
+    }
+    return chain;
+}
+
+/* Kotlin createInventoryDirectory: makes the missing directories owner-only, checking each one. */
+static int create_directory(const char *directory, unsigned uid, char *resolved, char *bad, size_t bad_size)
+{
+    int found = trusted_directory(directory, uid, resolved, bad, bad_size);
+    if (found != -1) {
+        return found;
+    }
+    char parent[PATH_MAX];
+    snprintf(parent, sizeof parent, "%s", directory);
+    char *slash = strrchr(parent, '/');
+    if (slash == NULL || slash == parent) {
+        return -1;
+    }
+    *slash = '\0';
+    char resolved_parent[PATH_MAX];
+    int made = create_directory(parent, uid, resolved_parent, bad, bad_size);
+    if (made != 1) {
+        return made;
+    }
+    char child[PATH_MAX];
+    size_t lp = strlen(resolved_parent), lc = strlen(slash + 1);
+    if (lp + 1 + lc >= sizeof child) {
+        return -1;
+    }
+    memcpy(child, resolved_parent, lp);
+    child[lp] = '/';
+    memcpy(child + lp + 1, slash + 1, lc + 1);
+    if (mkdir(child, 0700) != 0 && errno != EEXIST) {
+        return -1;
+    }
+    return trusted_directory(child, uid, resolved, bad, bad_size);
+}
+
+static void put_inventory_json(output *out, const rvd_inventory *inventory)
+{
+    put(out, "[");
+    for (size_t i = 0; i < inventory->count; i++) {
+        const rvd_compartment *c = &inventory->entries[i];
+        put(out, "%s{\"id\":", i ? "," : "");
+        put_string(out, c->id);
+        put(out, ",\"name\":");
+        put_string(out, c->name);
+        put(out, ",\"runtime\":{\"backend\":\"%s\",\"instanceId\":\"%s\"}", KINDS[c->kind], c->instance);
+        if (c->guarantee_count > 0) {
+            put(out, ",\"requiredGuarantees\":[");
+            for (size_t g = 0; g < c->guarantee_count; g++) {
+                put(out, "%s\"%s\"", g ? "," : "", GUARANTEES[c->guarantees[g]]);
+            }
+            put(out, "]");
+        }
+        if (c->group[0] != '\0') {
+            put(out, ",\"group\":");
+            put_string(out, c->group);
+        }
+        put(out, "}");
+    }
+    put(out, "]\n");
+}
+
+int rvd_inventory_update(unsigned uid, int create_default_directory, rvd_inventory_editor edit, void *context,
+                         char *reason, size_t size)
+{
+    char path[PATH_MAX];
+    int explicit;
+    if (inventory_path(path, sizeof path, &explicit, reason, size) != 0) {
+        return -1;
+    }
+    const char *slash = strrchr(path, '/');
+    if (path[0] != '/' || slash == NULL || slash[1] == '\0') {
+        say(reason, size, "Use an absolute compartment configuration file path");
+        return -1;
+    }
+    char directory[PATH_MAX];
+    size_t dir_length = slash == path ? 1 : (size_t)(slash - path);
+    memcpy(directory, path, dir_length);
+    directory[dir_length] = '\0';
+    const char *name = slash + 1;
+    char resolved[PATH_MAX], bad[PATH_MAX];
+    int found = !explicit && create_default_directory ? create_directory(directory, uid, resolved, bad, sizeof bad)
+                                                       : trusted_directory(directory, uid, resolved, bad, sizeof bad);
+    if (found == -1) {
+        say(reason, size, "No usable inventory directory at %s", directory);
+        return -1;
+    }
+    if (found == 0) {
+        say(reason, size, "The compartment configuration directory %s must be protected against changes by other users", bad);
+        return -1;
+    }
+    struct stat info;
+    if (lstat(resolved, &info) != 0 || info.st_uid != uid || (info.st_mode & 022) != 0) {
+        say(reason, size, "The inventory directory %s must be owned by you without group or other write permissions", resolved);
+        return -1;
+    }
+    char file[PATH_MAX], lock_path[PATH_MAX], temp[PATH_MAX];
+    const char *sep = strcmp(resolved, "/") == 0 ? "" : "/";
+    if (strlen(resolved) + strlen(name) + 24 >= PATH_MAX) {
+        say(reason, size, "Use an absolute compartment configuration file path");
+        return -1;
+    }
+    snprintf(file, sizeof file, "%s%s%s", resolved, sep, name);
+    snprintf(lock_path, sizeof lock_path, "%s%s.%s.lock", resolved, sep, name);
+    snprintf(temp, sizeof temp, "%s%s.inventory-XXXXXX.tmp", resolved, sep);
+    int lock = open(lock_path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (lock < 0 && errno == EEXIST) {
+        lock = open(lock_path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (lock >= 0 && (fstat(lock, &info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != uid || (info.st_mode & 022) != 0)) {
+            close(lock);
+            say(reason, size,
+                "The compartment configuration at %s must be a regular file owned by the service user without group or "
+                "other write permissions",
+                lock_path);
+            return -1;
+        }
+    }
+    if (lock < 0) {
+        say(reason, size, "Could not open the inventory lock at %s", lock_path);
+        return -1;
+    }
+    struct flock hold = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    if (fcntl(lock, F_SETLK, &hold) != 0) {
+        close(lock);
+        say(reason, size, "Another command is updating the inventory. Try again.");
+        return -1;
+    }
+    int result = -1;
+    rvd_inventory *current = calloc(1, sizeof *current);
+    char *text = malloc(MAX_INVENTORY_BYTES + 2);
+    char *encoded = malloc(MAX_INVENTORY_BYTES * 4);
+    if (current == NULL || text == NULL || encoded == NULL) {
+        say(reason, size, "Could not update the compartment inventory");
+        goto done;
+    }
+    size_t length = 0;
+    int got = read_file(file, uid, 1, text, &length, reason, size);
+    if (got < 0) {
+        goto done;
+    }
+    if (got == 0) {
+        text[length] = '\0';
+        if (rvd_inventory_parse(text, length, current, reason, size) != 0) {
+            goto done;
+        }
+    }
+    if (edit(current, context, reason, size) != 0) {
+        goto done;
+    }
+    output out = {encoded, MAX_INVENTORY_BYTES * 4, 0};
+    put_inventory_json(&out, current);
+    if (out.used < 0 || out.used > MAX_INVENTORY_BYTES) {
+        say(reason, size, "Compartment configuration exceeds 8 KiB");
+        goto done;
+    }
+    int fd = mkstemps(temp, 4);
+    if (fd < 0) {
+        say(reason, size, "Could not write the compartment inventory in %s", resolved);
+        goto done;
+    }
+    size_t written = 0;
+    while (written < (size_t)out.used) {
+        ssize_t n = write(fd, encoded + written, (size_t)out.used - written);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        written += (size_t)n;
+    }
+    int ok = written == (size_t)out.used && fchmod(fd, 0600) == 0 && fsync(fd) == 0;
+    ok = close(fd) == 0 && ok;
+    if (!ok || rename(temp, file) != 0) {
+        unlink(temp);
+        say(reason, size, "Could not write the compartment inventory in %s", resolved);
+        goto done;
+    }
+    result = 0;
+done:
+    free(current);
+    free(text);
+    free(encoded);
+    close(lock); /* closing releases the lock */
+    return result;
+}
+
+/* ----- the checks the Kotlin client made on its arguments ----- */
+
+int rvd_inventory_valid_id(const char *text)
+{
+    return valid_id(text);
+}
+
+int rvd_inventory_runtime(const char *backend, const char *instance, rvd_kind *kind, char *reason, size_t size)
+{
+    int index = pick(backend, KINDS, sizeof KINDS / sizeof KINDS[0]);
+    if (index < 0) {
+        say(reason, size, "Use ROOTLESS_PODMAN, LIBVIRT_QEMU_SESSION or LIBVIRT_QEMU_SYSTEM as the backend");
+        return -1;
+    }
+    if (index == RVD_KIND_ROOTLESS_PODMAN || index == RVD_KIND_INTEGRATED_CONTAINER) {
+        if (!valid_container_id(instance)) {
+            say(reason, size, "Use a full Podman container ID");
+            return -1;
+        }
+    } else if (!valid_uuid(instance)) {
+        say(reason, size, "Use a canonical lowercase libvirt domain UUID");
+        return -1;
+    }
+    *kind = (rvd_kind)index;
+    return 0;
+}
+
+int rvd_inventory_valid_name(const char *text)
+{
+    return strlen(text) < sizeof(((rvd_compartment *)0)->name) && valid_name(text);
+}
+
+int rvd_inventory_read_present(unsigned uid, rvd_inventory *out, char *reason, size_t size)
+{
+    char path[PATH_MAX];
+    int explicit;
+    memset(out, 0, sizeof *out);
+    if (inventory_path(path, sizeof path, &explicit, reason, size) != 0) {
+        return -1;
+    }
+    char text[MAX_INVENTORY_BYTES + 2];
+    size_t length = 0;
+    int got = read_file(path, uid, 1, text, &length, reason, size);
+    if (got != 0) {
+        return got < 0 ? -1 : 0;
+    }
+    text[length] = '\0';
+    return rvd_inventory_parse(text, length, out, reason, size);
+}
+
 /* ----- the daemon's copy, and its replies ----- */
 
 static rvd_inventory current;
@@ -527,12 +808,6 @@ const rvd_compartment *rvd_inventory_find(const char *id, int protocol)
     }
     return NULL;
 }
-
-typedef struct {
-    char *buf;
-    size_t capacity;
-    int used;
-} output;
 
 static void put(output *out, const char *format, ...)
 {

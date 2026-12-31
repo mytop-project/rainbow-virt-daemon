@@ -53,6 +53,23 @@ int rvd_inventory_load(unsigned uid, char *reason, size_t reason_size);
 /* Changes each time the inventory is loaded or reloaded: a plan made before a reload no longer applies. */
 unsigned long rvd_inventory_generation(void);
 
+/* The Kotlin client's argument checks: a compartment ID, a backend name with its runtime ID (0 with the kind, or -1 with
+ * the reason), and a display name. */
+int rvd_inventory_valid_id(const char *text);
+int rvd_inventory_runtime(const char *backend, const char *instance, rvd_kind *kind, char *reason, size_t reason_size);
+int rvd_inventory_valid_name(const char *text);
+
+/* Reads the inventory file as it is now, a missing file (even a named one) being an empty inventory. */
+int rvd_inventory_read_present(unsigned uid, rvd_inventory *out, char *reason, size_t reason_size);
+
+/* Changes the inventory file the way the Kotlin client did: under its lock file, through an owner-only temporary file
+ * and an atomic rename, at most 8 KiB, with the same directory rules. `edit` changes the entries read from the file (none
+ * when it does not exist) and returns 0, or -1 with the reason. The daemon's own copy changes only on reload-inventory.
+ * Returns 0, or -1 with the reason. */
+typedef int (*rvd_inventory_editor)(rvd_inventory *inventory, void *context, char *reason, size_t reason_size);
+int rvd_inventory_update(unsigned uid, int create_default_directory, rvd_inventory_editor edit, void *context,
+                         char *reason, size_t reason_size);
+
 /* Writes the `compartments` reply for a client of `protocol` into `buf`. Returns its length or -1. */
 int rvd_inventory_render(const rvd_inventory *inventory, int protocol, char *buf, size_t capacity);
 
