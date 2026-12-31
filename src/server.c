@@ -448,6 +448,11 @@ static void accept_one(server *s, int listener)
         return;
     }
     c.klass = rvd_classify(&c.caller, s->options->rules, s->options->rules ? s->options->rule_count : 0);
+    if (s->options->explain_trust && c.klass == RVD_CLASS_UNKNOWN) {
+        fprintf(stderr, "rainbow-virt-daemon: untrusted caller pid=%d exe=%s cgroup=%s nondumpable=%d\n", c.caller.pid,
+                c.caller.exe[0] ? c.caller.exe : "(unreadable)", c.caller.cgroup[0] ? c.caller.cgroup : "(unreadable)",
+                c.caller.nondumpable);
+    }
     c.in_capacity = 512;
     c.in = malloc(c.in_capacity);
     if (c.in == NULL) {
@@ -628,6 +633,6 @@ int rvd_serve_with(const rvd_serve_options *options)
 
 int rvd_serve(const char *path, int max_requests)
 {
-    rvd_serve_options options = {path, -1, max_requests, 0, NULL, 0, -1};
+    rvd_serve_options options = {path, -1, max_requests, 0, NULL, 0, -1, 0};
     return rvd_serve_with(&options);
 }

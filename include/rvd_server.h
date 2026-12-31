@@ -13,6 +13,7 @@ typedef struct {
     const rvd_trust_rule *rules;    /* the trust list; NULL or 0 rules trusts nobody */
     size_t rule_count;
     int event_fd;                   /* the event journal's wake-up pipe (rvd_events_fd), or -1 for no subscriptions */
+    int explain_trust;              /* log what the daemon saw of each caller the trust list did not match */
 } rvd_serve_options;
 
 /* Serves many connections at once in one poll loop, only for the same user. A connection is either one line request

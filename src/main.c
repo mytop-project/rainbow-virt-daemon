@@ -13,13 +13,13 @@
 static int usage(void)
 {
     fprintf(stderr, "Usage: rainbow-virt-daemon (--listen SOCKET_PATH | --socket-activated) [--idle-exit SECONDS] "
-                    "[--trust FILE] [--audit FILE] [--libvirt URI]... [--no-libvirt]\n");
+                    "[--trust FILE] [--explain-trust] [--audit FILE] [--libvirt URI]... [--no-libvirt]\n");
     return 2;
 }
 
 int main(int argc, char **argv)
 {
-    rvd_serve_options options = {NULL, -1, 0, 0, NULL, 0, -1};
+    rvd_serve_options options = {NULL, -1, 0, 0, NULL, 0, -1, 0};
     const char *trust = DEFAULT_TRUST;
     int activated = 0;
     const char *uris[RVD_LIBVIRT_MAX];
@@ -49,6 +49,8 @@ int main(int argc, char **argv)
             uri_count++;
         } else if (strcmp(argv[i], "--audit") == 0 && i + 1 < argc) {
             audit_path = argv[++i];
+        } else if (strcmp(argv[i], "--explain-trust") == 0) {
+            options.explain_trust = 1;
         } else if (strcmp(argv[i], "--no-libvirt") == 0) {
             no_libvirt = 1;
         } else {

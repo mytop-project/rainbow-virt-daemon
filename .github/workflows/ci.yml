@@ -80,7 +80,7 @@ jobs:
           cp build/rainbow-virt-daemon "$RUNNER_TEMP/rainbow-virt-daemon"
           sudo setcap cap_sys_ptrace+ep "$RUNNER_TEMP/rainbow-virt-daemon"
           MYTOP_COMPARTMENTS_FILE="$RUNNER_TEMP/inventory/compartments.json" "$RUNNER_TEMP/rainbow-virt-daemon" --listen "$sock" \
-            --trust /etc/rainbow-virt-daemon/trust.conf --audit "$RUNNER_TEMP/audit.log" 2> out/daemon.log &
+            --trust /etc/rainbow-virt-daemon/trust.conf --explain-trust --audit "$RUNNER_TEMP/audit.log" 2> out/daemon.log &
           for _ in $(seq 100); do test -S "$sock" && break; sleep 0.1; done
           status=0
           systemd-run --user --scope --quiet --slice=rvdconformance.slice --unit=rvd-conformance-check -- \
@@ -91,7 +91,7 @@ jobs:
             cat trust.conf
             systemd-run --user --scope --quiet --slice=rvdconformance.slice -- cat /proc/self/cgroup
             getcap "$RUNNER_TEMP/rainbow-virt-daemon"
-            head -5 out/daemon.log
+            grep -m3 untrusted out/daemon.log || head -5 out/daemon.log
             exit 1
           }
           exit $status
