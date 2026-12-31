@@ -632,7 +632,7 @@ int rvd_inventory_update(unsigned uid, int create_default_directory, rvd_invento
         say(reason, size, "The inventory directory %s must be owned by you without group or other write permissions", resolved);
         return -1;
     }
-    char file[PATH_MAX], lock_path[PATH_MAX], temp[PATH_MAX];
+    char file[2 * PATH_MAX + 32], lock_path[2 * PATH_MAX + 32], temp[PATH_MAX + 32];
     const char *sep = strcmp(resolved, "/") == 0 ? "" : "/";
     if (strlen(resolved) + strlen(name) + 24 >= PATH_MAX) {
         say(reason, size, "Use an absolute compartment configuration file path");
@@ -640,7 +640,8 @@ int rvd_inventory_update(unsigned uid, int create_default_directory, rvd_invento
     }
     snprintf(file, sizeof file, "%s%s%s", resolved, sep, name);
     snprintf(lock_path, sizeof lock_path, "%s%s.%s.lock", resolved, sep, name);
-    snprintf(temp, sizeof temp, "%s%s.inventory-XXXXXX.tmp", resolved, sep);
+    memcpy(temp, file, strlen(resolved) + strlen(sep));
+    strcpy(temp + strlen(resolved) + strlen(sep), ".inventory-XXXXXX.tmp");
     int lock = open(lock_path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (lock < 0 && errno == EEXIST) {
         lock = open(lock_path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
