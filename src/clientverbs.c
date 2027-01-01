@@ -2693,7 +2693,7 @@ static int compose_projects_list(compose_project *projects, size_t max, char *re
                 break;
             }
             placed[chosen] = 1;
-            snprintf(p->order[p->order_count++], 65, "%s", p->services[chosen].name);
+            memcpy(p->order[p->order_count++], p->services[chosen].name, 65);
         }
         if (p->looped && p->problem_count < 8) {
             snprintf(p->problems[p->problem_count++], 200, "The service dependencies form a loop, so no start order exists");
