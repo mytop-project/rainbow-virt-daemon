@@ -53,8 +53,22 @@ int rvd_trust_parse(const char *text, rvd_trust_list *out);
 int rvd_trust_load(const char *path, rvd_trust_list *out);
 
 /* Reads the credentials of the peer of the connected Unix socket `fd`. When the kernel offers a pidfd for the peer it
- * is used to confirm the process is still the one that connected. Returns 0, or -1 when the peer cannot be identified. */
+ * is used to confirm the process is still the one that connected. The program, scope and dumpable state come from the
+ * identity helper (J4f) when its socket is there and root made it, otherwise from what this process can read itself.
+ * Returns 0, or -1 when the peer cannot be identified. */
 int rvd_caller_read(int fd, rvd_caller *out);
+
+/* The same, always reading /proc itself: what the identity helper does for the daemon. */
+int rvd_caller_read_direct(int fd, rvd_caller *out);
+
+/* The identity helper's socket (a system socket unit creates it). rvd_caller_set_helper replaces it, for tests; NULL
+ * or "" turns the helper off. */
+#define RVD_IDENTITY_SOCKET "/run/rainbow-virtd-identity.sock"
+void rvd_caller_set_helper(const char *path);
+
+/* The helper's answer: "ok D\nEXE\nCGROUP\n" (D is 1 when the peer is not dumpable) or "no REASON\n". */
+#define RVD_IDENTITY_REPLY_MAX 600
+int rvd_identity_parse(const char *reply, rvd_caller *out);
 
 /* Pure function: the class of `caller` under `rules`. No rule matching means RVD_CLASS_UNKNOWN. */
 rvd_class rvd_classify(const rvd_caller *caller, const rvd_trust_rule *rules, size_t count);

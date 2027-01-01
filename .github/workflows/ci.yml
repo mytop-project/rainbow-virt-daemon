@@ -60,7 +60,7 @@ jobs:
       - name: Build the native daemon
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target rainbow-virt-daemon rainbow-virtd-client
+          cmake --build build --target rainbow-virt-daemon rainbow-virtd-client rainbow-virtd-identity
       - name: Compare with the Kotlin recording
         shell: bash
         run: |
@@ -78,13 +78,14 @@ jobs:
           printf 'shell %s /user.slice/user-%s.slice/user@%s.service/rvdconformance.slice/\n' "$client" "$uid" "$uid" >> trust.conf
           sudo install -D -o root -g root -m 0644 trust.conf /etc/rainbow-virt-daemon/trust.conf
           sock="$XDG_RUNTIME_DIR/rainbow-virtd/agent.sock"
-          # A daemon running as the user cannot read the program of a caller that is not dumpable: the kernel allows
-          # that only with CAP_SYS_PTRACE. Until the identity check runs with privilege (decision pending on tracker
-          # #1037), this test copy gets the capability so the trust path itself is exercised. No package does this.
-          cp build/rainbow-virt-daemon "$RUNNER_TEMP/rainbow-virt-daemon"
-          sudo setcap cap_sys_ptrace+ep "$RUNNER_TEMP/rainbow-virt-daemon"
-          MYTOP_COMPARTMENTS_FILE="$RUNNER_TEMP/inventory/compartments.json" "$RUNNER_TEMP/rainbow-virt-daemon" --listen "$sock" \
-            --trust /etc/rainbow-virt-daemon/trust.conf --explain-trust --audit "$RUNNER_TEMP/audit.log" 2> out/daemon.log &
+          # A daemon running as the user cannot read the program of a caller that is not dumpable; the identity helper
+          # (tracker #1037, J4f), a system service, reads it for the daemon. Here it runs as root on a test socket in /run.
+          identity=/run/rvd-identity-ci.sock
+          sudo build/rainbow-virtd-identity --listen "$identity" 2> out/identity.log &
+          for _ in $(seq 100); do test -S "$identity" && break; sleep 0.1; done
+          MYTOP_COMPARTMENTS_FILE="$RUNNER_TEMP/inventory/compartments.json" build/rainbow-virt-daemon --listen "$sock" \
+            --trust /etc/rainbow-virt-daemon/trust.conf --identity-socket "$identity" --explain-trust \
+            --audit "$RUNNER_TEMP/audit.log" 2> out/daemon.log &
           for _ in $(seq 100); do test -S "$sock" && break; sleep 0.1; done
           status=0
           systemd-run --user --scope --quiet --slice=rvdconformance.slice --unit=rvd-conformance-check -- \
@@ -101,6 +102,8 @@ jobs:
           case "$out_cli" in *'"type":"valid"'*) ;; *) status=1 ;; esac
           if systemd-run --user --scope --quiet --slice=rvdconformance.slice --unit=rvd-client-cli2 -- "$client" unenroll nobody ROOTLESS_PODMAN x 2> out/cli-err.txt; then status=1; fi
           grep -q '^rainbow-virtd: Use a full Podman container ID' out/cli-err.txt || { cat out/cli-err.txt; status=1; }
+          # The identity helper's own refusals.
+          "$python3" -I tests/identity.py "$identity" || status=$?
           # The viewer's lease check: silent, exit 2 for an execution that is not the VM's current one.
           vm_uuid=$("$python3" -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["VM_UUID"])' out/vars.json)
           code=0; systemd-run --user --scope --quiet --slice=rvdconformance.slice --unit=rvd-client-cli3 -- "$client" \
@@ -111,7 +114,7 @@ jobs:
             echo "The checker was never trusted. Trust list, the checker's scope and the daemon's capability:"
             cat trust.conf
             systemd-run --user --scope --quiet --slice=rvdconformance.slice -- cat /proc/self/cgroup
-            getcap "$RUNNER_TEMP/rainbow-virt-daemon"
+            tail -20 out/identity.log
             grep -m3 untrusted out/daemon.log || head -5 out/daemon.log
             exit 1
           }

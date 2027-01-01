@@ -1,0 +1,12 @@
+# The identity helper of the Rainbow virtualization daemon (tracker #1037, J4f). Every user's daemon may ask it about
+# the callers of its own socket; it answers only about the asker's own programs.
+[Unit]
+Description=Identity of the callers of the Rainbow virtualization daemon
+
+[Socket]
+ListenStream=/run/rainbow-virtd-identity.sock
+SocketMode=0666
+Accept=no
+
+[Install]
+WantedBy=sockets.target

@@ -10,6 +10,10 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <sys/time.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #ifndef SO_PEERPIDFD
@@ -70,7 +74,106 @@ static void read_identity_files(rvd_caller *out)
     }
 }
 
-int rvd_caller_read(int fd, rvd_caller *out)
+static char helper_path[108] = RVD_IDENTITY_SOCKET;
+
+void rvd_caller_set_helper(const char *path)
+{
+    snprintf(helper_path, sizeof helper_path, "%s", path ? path : "");
+}
+
+/* The helper's socket counts only when root made it: a socket owned by root in a folder owned by root that nobody else
+ * may write, so no program of this user can stand in for the helper. */
+static int helper_trusted(void)
+{
+    char folder[sizeof helper_path];
+    snprintf(folder, sizeof folder, "%s", helper_path);
+    char *slash = strrchr(folder, '/');
+    if (slash == NULL || helper_path[0] != '/') {
+        return 0;
+    }
+    if (slash == folder) {
+        slash[1] = '\0';
+    } else {
+        *slash = '\0';
+    }
+    struct stat dir, sock;
+    return stat(folder, &dir) == 0 && S_ISDIR(dir.st_mode) && dir.st_uid == 0 && (dir.st_mode & 022) == 0 &&
+           lstat(helper_path, &sock) == 0 && S_ISSOCK(sock.st_mode) && sock.st_uid == 0;
+}
+
+/* Asks the identity helper about the peer of `fd`. Returns 0 with out->exe, out->cgroup and out->nondumpable set, or -1. */
+static int ask_helper(int fd, rvd_caller *out)
+{
+    if (helper_path[0] == '\0' || !helper_trusted()) {
+        return -1;
+    }
+    int helper = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    memcpy(address.sun_path, helper_path, strlen(helper_path) + 1);
+    struct timeval limit = {0, 500000};
+    if (helper < 0 || setsockopt(helper, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit) != 0 ||
+        setsockopt(helper, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit) != 0 ||
+        connect(helper, (struct sockaddr *)&address, sizeof address) != 0) {
+        if (helper >= 0) {
+            close(helper);
+        }
+        return -1;
+    }
+    char byte = 'Q';
+    struct iovec part = {&byte, 1};
+    union {
+        char buffer[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } control;
+    memset(&control, 0, sizeof control);
+    struct msghdr message = {.msg_iov = &part, .msg_iovlen = 1, .msg_control = control.buffer, .msg_controllen = sizeof control.buffer};
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(header), &fd, sizeof(int));
+    char reply[RVD_IDENTITY_REPLY_MAX + 1];
+    size_t used = 0;
+    int result = -1;
+    if (sendmsg(helper, &message, MSG_NOSIGNAL) == 1) {
+        for (;;) {
+            ssize_t n = read(helper, reply + used, sizeof reply - 1 - used);
+            if (n <= 0) {
+                break;
+            }
+            used += (size_t)n;
+            if (used == sizeof reply - 1) {
+                break;
+            }
+        }
+        reply[used] = '\0';
+        result = rvd_identity_parse(reply, out);
+    }
+    close(helper);
+    return result;
+}
+
+int rvd_identity_parse(const char *reply, rvd_caller *out)
+{
+    /* "ok D\nEXE\nCGROUP\n", D being 1 for a process that is not dumpable */
+    if (strncmp(reply, "ok ", 3) != 0 || (reply[3] != '0' && reply[3] != '1') || reply[4] != '\n') {
+        return -1;
+    }
+    const char *exe = reply + 5, *end_exe = strchr(exe, '\n');
+    const char *cgroup = end_exe ? end_exe + 1 : NULL, *end_cgroup = cgroup ? strchr(cgroup, '\n') : NULL;
+    if (end_cgroup == NULL || end_cgroup[1] != '\0' || (size_t)(end_exe - exe) >= sizeof out->exe ||
+        (size_t)(end_cgroup - cgroup) >= sizeof out->cgroup) {
+        return -1;
+    }
+    memcpy(out->exe, exe, (size_t)(end_exe - exe));
+    out->exe[end_exe - exe] = '\0';
+    memcpy(out->cgroup, cgroup, (size_t)(end_cgroup - cgroup));
+    out->cgroup[end_cgroup - cgroup] = '\0';
+    out->nondumpable = reply[3] == '1';
+    return 0;
+}
+
+static int read_peer(int fd, rvd_caller *out, int use_helper)
 {
     struct ucred peer;
     socklen_t size = sizeof peer;
@@ -88,7 +191,11 @@ int rvd_caller_read(int fd, rvd_caller *out)
     if (getsockopt(fd, SOL_SOCKET, SO_PEERPIDFD, &pidfd, &fdsize) == 0 && pidfd >= 0) {
         have_pidfd = 1;
     }
-    read_identity_files(out);
+    /* A program of this user that set itself not dumpable hides its /proc files from the daemon; the helper, a system
+     * service, can read them (J4f). Without the helper the daemon reads what it can itself. */
+    if (!use_helper || ask_helper(fd, out) != 0) {
+        read_identity_files(out);
+    }
     if (have_pidfd) {
         /* Signal 0 only checks that the process the pidfd names is still alive: if it exited, its pid may have been reused
          * and the files read above are not its. */
@@ -99,6 +206,16 @@ int rvd_caller_read(int fd, rvd_caller *out)
         }
     }
     return 0;
+}
+
+int rvd_caller_read(int fd, rvd_caller *out)
+{
+    return read_peer(fd, out, 1);
+}
+
+int rvd_caller_read_direct(int fd, rvd_caller *out)
+{
+    return read_peer(fd, out, 0);
 }
 
 rvd_class rvd_classify(const rvd_caller *caller, const rvd_trust_rule *rules, size_t count)

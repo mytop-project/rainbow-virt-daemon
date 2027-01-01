@@ -15,7 +15,8 @@
 static int usage(void)
 {
     fprintf(stderr, "Usage: rainbow-virt-daemon (--listen SOCKET_PATH | --socket-activated) [--idle-exit SECONDS] "
-                    "[--trust FILE] [--explain-trust] [--audit FILE] [--libvirt URI]... [--no-libvirt]\n");
+                    "[--trust FILE] [--identity-socket PATH | --no-identity-helper] [--explain-trust] [--audit FILE] [--libvirt URI]... "
+                    "[--no-libvirt]\n");
     return 2;
 }
 
@@ -51,6 +52,10 @@ int main(int argc, char **argv)
             uri_count++;
         } else if (strcmp(argv[i], "--audit") == 0 && i + 1 < argc) {
             audit_path = argv[++i];
+        } else if (strcmp(argv[i], "--identity-socket") == 0 && i + 1 < argc) {
+            rvd_caller_set_helper(argv[++i]);
+        } else if (strcmp(argv[i], "--no-identity-helper") == 0) {
+            rvd_caller_set_helper(NULL);
         } else if (strcmp(argv[i], "--explain-trust") == 0) {
             options.explain_trust = 1;
         } else if (strcmp(argv[i], "--no-libvirt") == 0) {

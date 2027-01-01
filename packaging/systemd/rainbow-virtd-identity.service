@@ -1,0 +1,32 @@
+# Reads /proc for the daemon's trust check and does nothing else. It runs as a dynamic user with one capability,
+# CAP_SYS_PTRACE, which is what reading the program of a process that set itself not dumpable takes.
+[Unit]
+Description=Identity of the callers of the Rainbow virtualization daemon
+Requires=rainbow-virtd-identity.socket
+
+[Service]
+ExecStart=/usr/libexec/rainbow-virtd/rainbow-virtd-identity --socket-activated --idle-exit 60
+DynamicUser=yes
+AmbientCapabilities=CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_SYS_PTRACE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077

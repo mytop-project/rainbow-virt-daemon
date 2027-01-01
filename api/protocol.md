@@ -49,7 +49,17 @@ no control characters, at most 262144 bytes. Each reply is a frame with the same
   a missing file trusts nobody, and a file that is unsafe or has any malformed line is ignored whole (fail closed).
 - A caller matches a rule only when its executable is exactly the rule's, its cgroup is the rule's scope or below it, and
   it is not dumpable (the program called `prctl(PR_SET_DUMPABLE, 0)`, so other programs of the same user cannot attach to
-  it or read its memory). The daemon reads this from the system (root ownership of `/proc/PID`), never from the request.
+  it or read its memory). The daemon reads this from the system (root ownership of `/proc/PID/stat`), never from the
+  request.
+- A daemon running as the user cannot read the program of a caller that is not dumpable. The identity helper
+  `rainbow-virtd-identity` (tracker #1037, J4f) reads it instead: a socket-activated system service
+  (`rainbow-virtd-identity.socket`, `/run/rainbow-virtd-identity.sock`) running as a dynamic user with only
+  `CAP_SYS_PTRACE`. The daemon passes it the caller's connection (`SCM_RIGHTS`, with one byte); the helper answers
+  `ok D\nEXE\nCGROUP\n` (D is 1 for a caller that is not dumpable) or `no REASON\n`, only about callers of the asking
+  user, reads `/proc` and nothing else, and logs every answer. The daemon uses the socket only when root made it (a
+  root-owned socket in a root-owned folder nobody else can write); without it, it reads what it can itself and such callers
+  stay read only. `--identity-socket PATH` and `--no-identity-helper` are for tests. When J23 moves the daemon into the
+  system service, the daemon reads these facts itself.
 
 ## Protocol versions
 
