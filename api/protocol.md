@@ -113,7 +113,10 @@ message the Kotlin client gave.
 | `docker-compat` | none | `{"sockets":[{"path","provider","present","detail"}],"dockerCliPresent","composePresent","preferredSocket","steps"}` |
 | `docker-context` | `install` [NAME] | `ContextInstallReply.Installed` / `.AlreadyInstalled` (`path`, `name`, `useCommand`) or `.Refused` (`reason`) |
 | `podman-socket` | `status` or `enable` | `{"enabled","active"}` (each true, false or null) |
-| `snapshot-create`, `snapshot-list`, `snapshot-delete` | COMPARTMENT_ID [NAME] | `SnapshotReply.Created`, `.Listed`, `.Done`, `.Refused` or `.Failed`; containers only until J4d |
+| `snapshot-create`, `snapshot-list`, `snapshot-delete` | COMPARTMENT_ID [NAME] | `SnapshotReply.Created`, `.Listed`, `.Done`, `.Refused` or `.Failed`: committed Podman images for a container, libvirt internal snapshots for a VM |
+| `snapshot-revert` | COMPARTMENT_ID NAME `--confirm` | `SnapshotReply.Done`, `.Refused` or `.Failed`; a VM only |
+| `vm-define` | SPEC | `{"type":"defined","uuid","createdDisks","notes"}`, `refused` (`reasons`) or `failed` (`reason`) |
+| `vm-delete` | ID UUID [`--delete-disks`] | `type` ends in `VmDeleteReply.Deleted` (`compartmentId`, `uuid`, `deletedDisks`, `keptDisks`), `.Refused` (`reasons`) or `.Failed` (`reason`, `removed`) |
 | `compartment-metrics` | none | `MetricsReply.Metrics` (`readings`, `unavailable`) |
 | `compartment-events` | [SECONDS] | `MetricsReply.Events` (`events`, `notes`) or `.Failed` |
 
@@ -124,6 +127,17 @@ for `display`, and refuses display sharing when there are several.
 
 `rainbow-virtd-client [--socket PATH] VERB [ARGUMENT]...` sends these verbs (and any other request) in framed mode and
 prints the reply, with the Kotlin client's exit codes. J4e installs it as `rainbow-virtd`.
+
+`vm-define` checks a VmSpec against the daemon's own `host-capabilities` report and the libvirt report for the spec's
+connection, creates new images with `qemu-img`, writes a generated cloud-init seed (xorriso, genisoimage or mkisofs),
+and defines a stopped domain through the libvirt C API. The home folder is the daemon user's own, never a path from the
+spec. `vm-delete` undefines a stopped, enrolled VM with its NVRAM, managed save and snapshot metadata, takes it out of
+the list, and deletes only disk files inside `$XDG_DATA_HOME/lavender-containers/disks` when asked. Each is run once
+per request: its reply is never recomputed to fit a buffer.
+
+`compartment-display` and `compartment-console` capture through the libvirt C API (a screenshot of screen zero, up to
+three seconds of the serial console in safe mode), bound to the VM's activation. A line reply may reach 16 MiB for an
+8 MiB preview; in framed mode a preview that does not fit the 4 MiB frame is refused.
 
 The inventory edits write the file the way the Kotlin client did: under `.<file>.lock` (a POSIX record lock), through
 an owner-only temporary file and an atomic rename, at most 8 KiB, with the same directory checks. The daemon's own copy
