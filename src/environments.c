@@ -204,18 +204,22 @@ static json_object *describe(const rvd_compartment *c)
     }
     json_object_object_add(o, "health", health);
 
+    /* A running workload is judged by what is in force; a stopped one by what its next start will have. */
+    int active = observed && strcmp(rvd_environment_state(obs->state), "running") == 0;
+    int separate = active ? obs->separate_kernel : obs->planned_separate_kernel;
+    const rvd_residuals *kept = active ? &obs->residual : &obs->planned_residual;
     json_object *isolation = json_object_new_object();
-    int privileged = rvd_residuals_has(&obs->residual, RVD_PRIVILEGED_CONTAINER) ||
-                     rvd_residuals_has(&obs->residual, RVD_HOST_NAMESPACES);
-    int integrated = view.integrated || rvd_residuals_has(&obs->residual, RVD_SHARED_HOME_DIRECTORY);
+    int privileged = rvd_residuals_has(kept, RVD_PRIVILEGED_CONTAINER) || rvd_residuals_has(kept, RVD_HOST_NAMESPACES);
+    int integrated = view.integrated || rvd_residuals_has(kept, RVD_SHARED_HOME_DIRECTORY);
     json_object_object_add(isolation, "class",
-                           json_object_new_string(rvd_environment_isolation(observed, obs->separate_kernel, integrated, privileged)));
-    json_object_object_add(isolation, "separateKernel", observed ? json_object_new_boolean(obs->separate_kernel) : NULL);
+                           json_object_new_string(rvd_environment_isolation(observed, separate, integrated, privileged)));
+    json_object_object_add(isolation, "basis", observed ? json_object_new_string(active ? "in force" : "next start") : NULL);
+    json_object_object_add(isolation, "separateKernel", observed ? json_object_new_boolean(separate) : NULL);
     json_object *residual = json_object_new_array();
-    for (int i = 0; observed && i < obs->residual.count; i++) {
+    for (int i = 0; observed && i < kept->count; i++) {
         json_object *item = json_object_new_object();
-        json_object_object_add(item, "access", json_object_new_string(rvd_residual_name(obs->residual.items[i])));
-        json_object_object_add(item, "text", json_object_new_string(rvd_residual_text(obs->residual.items[i])));
+        json_object_object_add(item, "access", json_object_new_string(rvd_residual_name(kept->items[i])));
+        json_object_object_add(item, "text", json_object_new_string(rvd_residual_text(kept->items[i])));
         json_object_array_add(residual, item);
     }
     json_object_object_add(isolation, "residualAccess", residual);
