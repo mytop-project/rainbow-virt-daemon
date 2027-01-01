@@ -4,6 +4,7 @@
 #include "rvd_hostinfo.h"
 #include "rvd_environments.h"
 #include "rvd_inventory.h"
+#include "rvd_libvirt_xml.h"
 #include "rvd_observe.h"
 #include "rvd_providers.h"
 #include "rvd_vmdefine.h"
@@ -18,8 +19,6 @@
 #include <sys/stat.h>
 #include <libvirt/libvirt.h>
 #include <libvirt/virterror.h>
-#include <libxml/parser.h>
-#include <libxml/tree.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -3950,37 +3949,21 @@ static int vm_delete_failed(output *out, const char *reason, int removed)
     return out->used;
 }
 
-/* The file-backed disk images of a domain definition (device disk, type file, with a source file). */
+/* The file-backed disk images of a domain definition (device disk, type file, with a source file), read by the Rust
+ * parser (tracker #1037, D-MAP3). */
 static size_t domain_disk_files(const char *xml, char **paths, size_t max)
 {
     size_t count = 0;
-    xmlDocPtr doc = xmlReadMemory(xml, (int)strlen(xml), "domain.xml", NULL, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
-    xmlNodePtr root = doc ? xmlDocGetRootElement(doc) : NULL;
-    for (xmlNodePtr devices = root ? root->children : NULL; devices != NULL; devices = devices->next) {
-        if (devices->type != XML_ELEMENT_NODE || xmlStrcmp(devices->name, BAD_CAST "devices") != 0) {
-            continue;
-        }
-        for (xmlNodePtr disk = devices->children; disk != NULL; disk = disk->next) {
-            if (disk->type != XML_ELEMENT_NODE || xmlStrcmp(disk->name, BAD_CAST "disk") != 0) {
-                continue;
-            }
-            xmlChar *device = xmlGetProp(disk, BAD_CAST "device"), *type = xmlGetProp(disk, BAD_CAST "type");
-            int file_disk = device && type && xmlStrcmp(device, BAD_CAST "disk") == 0 && xmlStrcmp(type, BAD_CAST "file") == 0;
-            xmlFree(device);
-            xmlFree(type);
-            for (xmlNodePtr source = disk->children; file_disk && source != NULL; source = source->next) {
-                if (source->type == XML_ELEMENT_NODE && xmlStrcmp(source->name, BAD_CAST "source") == 0) {
-                    xmlChar *file = xmlGetProp(source, BAD_CAST "file");
-                    if (file != NULL && file[0] != '\0' && count < max) {
-                        paths[count++] = strdup((const char *)file);
-                    }
-                    xmlFree(file);
-                    break; /* ElementTree's find: the first source */
-                }
-            }
+    char *text = rvd_xml_domain_disk_files(xml);
+    json_object *list = text ? json_tokener_parse(text) : NULL;
+    rvd_xml_free(text);
+    for (size_t i = 0; list != NULL && json_object_is_type(list, json_type_array) && i < json_object_array_length(list); i++) {
+        json_object *item = json_object_array_get_idx(list, i);
+        if (json_object_is_type(item, json_type_string) && json_object_get_string_len(item) > 0 && count < max) {
+            paths[count++] = strdup(json_object_get_string(item));
         }
     }
-    xmlFreeDoc(doc);
+    json_object_put(list);
     return count;
 }
 

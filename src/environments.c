@@ -2,10 +2,13 @@
 
 #include "rvd_environments.h"
 #include "rvd_inventory.h"
+#include "rvd_libvirt_xml.h"
 #include "rvd_observe.h"
 #include "rvd_reply.h"
 
 #include <json-c/json.h>
+#include <libvirt/libvirt.h>
+#include <libvirt/virterror.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +22,7 @@ typedef struct {
     rvd_observation observation;
     json_object *resources; /* owned; NULL when the provider reports none */
     json_object *devices;   /* owned; NULL when the provider reports none */
+    json_object *definition; /* owned; the libvirt device tree, for VMs */
     int integrated;         /* the workload shares the user's home and session by design */
 } provider_view;
 
@@ -67,40 +71,69 @@ static void describe_integrated(const rvd_compartment *c, provider_view *view)
 
 /* ----- libvirt, session and system: one adapter, the connection is its parameter ----- */
 
+static void quiet(void *unused, virErrorPtr error)
+{
+    (void)unused;
+    (void)error;
+}
+
+/* The persistent definition, read-only, from a connection that is the one asked for. */
+static char *inactive_xml(const char *uri, const char *uuid)
+{
+    virSetErrorFunc(NULL, quiet);
+    virConnectPtr connection = virConnectOpenReadOnly(uri);
+    if (connection == NULL) {
+        return NULL;
+    }
+    char *actual = virConnectGetURI(connection);
+    const char *type = virConnectGetType(connection);
+    char *xml = NULL;
+    if (actual != NULL && strcmp(actual, uri) == 0 && type != NULL && strcmp(type, "QEMU") == 0) {
+        virDomainPtr domain = virDomainLookupByUUIDString(connection, uuid);
+        if (domain != NULL) {
+            xml = virDomainGetXMLDesc(domain, VIR_DOMAIN_XML_INACTIVE);
+            virDomainFree(domain);
+        }
+    }
+    free(actual);
+    virConnectClose(connection);
+    return xml;
+}
+
+static json_object *member(json_object *o, const char *key)
+{
+    json_object *v = NULL;
+    return o != NULL && json_object_object_get_ex(o, key, &v) ? v : NULL;
+}
+
 static void describe_libvirt(const char *uri, const rvd_compartment *c, provider_view *view)
 {
     rvd_observe_vm(uri, c->instance, "", &view->observation);
-    char *config = malloc(65536);
-    if (config == NULL) {
+    char *xml = inactive_xml(uri, c->instance);
+    if (xml == NULL) {
         return;
     }
-    int length = rvd_vm_config(uri, c->id, c->instance, config, 65536);
-    json_object *report = length > 0 ? json_tokener_parse(config) : NULL;
-    free(config);
-    if (report == NULL) {
+    char *text = rvd_xml_domain_tree(xml);
+    free(xml);
+    json_object *tree = text ? json_tokener_parse(text) : NULL;
+    rvd_xml_free(text);
+    if (tree == NULL || member(tree, "error") != NULL) {
+        json_object_put(tree);
         return;
     }
-    json_object *type = NULL;
-    if (json_object_object_get_ex(report, "type", &type) && strcmp(json_object_get_string(type), "unavailable") == 0) {
-        json_object_put(report);
-        return;
-    }
+    json_object *memory = member(tree, "memory"), *vcpus = member(tree, "vcpus"), *devices = member(tree, "devices");
     json_object *r = json_object_new_object();
-    static const char *const FIELDS[] = {"vcpus", "maxVcpus", "memoryBytes", "maxMemoryBytes"};
-    for (size_t i = 0; i < 4; i++) {
-        json_object *v = NULL;
-        json_object_object_add(r, FIELDS[i], json_object_object_get_ex(report, FIELDS[i], &v) ? json_object_get(v) : NULL);
-    }
+    json_object_object_add(r, "vcpus", json_object_get(member(vcpus, "current")));
+    json_object_object_add(r, "maxVcpus", json_object_get(member(vcpus, "max")));
+    json_object_object_add(r, "memoryBytes", json_object_get(member(memory, "bytes")));
+    json_object_object_add(r, "maxMemoryBytes", json_object_get(member(memory, "maxBytes")));
     json_object_object_add(r, "cpuShares", NULL);
     json_object_object_add(r, "memoryLimitBytes", NULL);
-    json_object *disks = NULL, *interfaces = NULL;
-    json_object_object_add(r, "disks", json_object_object_get_ex(report, "disks", &disks) ? json_object_get(disks) : NULL);
+    json_object_object_add(r, "disks", json_object_get(member(devices, "disks")));
     view->resources = r;
-    json_object *d = json_object_new_object();
-    json_object_object_add(d, "interfaces",
-                           json_object_object_get_ex(report, "interfaces", &interfaces) ? json_object_get(interfaces) : NULL);
-    view->devices = d;
-    json_object_put(report);
+    view->devices = json_object_get(devices);
+    view->definition = json_object_get(tree);
+    json_object_put(tree);
 }
 
 static void describe_session(const rvd_compartment *c, provider_view *view)
@@ -228,6 +261,7 @@ static json_object *describe(const rvd_compartment *c)
 
     json_object_object_add(o, "resources", view.resources);
     json_object_object_add(o, "devices", view.devices);
+    json_object_object_add(o, "definition", view.definition);
 
     /* Filled by later jobs; present so clients can be written against the final shape. */
     static const struct {

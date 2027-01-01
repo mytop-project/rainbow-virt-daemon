@@ -86,6 +86,9 @@ expect("the box is a rootless Podman environment with no label yet",
 expect("the VM is a session libvirt environment with its resources",
        vm.get("provider", {}).get("id") == "libvirt:qemu:///session" and vm.get("isolation", {}).get("class") == "Separate computer"
        and isinstance(vm.get("resources", {}).get("vcpus"), int) and isinstance(vm.get("resources", {}).get("memoryBytes"), int), vm)
+expect("the VM's definition comes from the Rust device tree",
+       vm.get("definition", {}).get("os", {}).get("type") == "hvm" and isinstance(vm.get("devices", {}).get("disks"), list)
+       and "controllers" in vm.get("devices", {}), vm)
 expect("later fields are present and empty", all(k in box and box[k] is None for k in ("template", "network", "provides", "grants"))
        and box.get("notYetProvided", {}).get("grants") == "J5a", box)
 r = ask("environment-set", "conf-box", "label", "blue")

@@ -14,6 +14,9 @@ BuildRequires:  pkgconfig(libvirt) >= 8.0
 BuildRequires:  pkgconfig(libcrypto) >= 3.0
 BuildRequires:  pkgconfig(json-c) >= 0.15
 BuildRequires:  pkgconfig(libxml-2.0) >= 2.9
+# libvirt XML is read by a small Rust library (tracker #1037, D-MAP3), built offline from Fedora's crate registry.
+BuildRequires:  cargo-rpm-macros
+BuildRequires:  (crate(roxmltree/default) >= 0.19 with crate(roxmltree/default) < 0.22)
 Requires:       podman
 Requires:       systemd
 Suggests:       %{name}-vm
@@ -55,9 +58,11 @@ VM viewer.
 
 %prep
 %autosetup
+# Cargo finds this configuration from the build directory below the sources.
+%cargo_prep
 
 %build
-%cmake -DCMAKE_BUILD_TYPE=Release -DRVD_WERROR=OFF
+%cmake -DCMAKE_BUILD_TYPE=Release -DRVD_WERROR=OFF -DCMAKE_SKIP_BUILD_RPATH=ON
 %cmake_build --target rainbow-virt-daemon rainbow-virtd-client rainbow-virtd-identity
 
 %install
@@ -65,6 +70,7 @@ install -d %{buildroot}%{_libexecdir}/%{name} %{buildroot}%{_bindir}
 install -m 755 %{__cmake_builddir}/rainbow-virt-daemon %{buildroot}%{_libexecdir}/%{name}/rainbow-virt-daemon
 install -m 755 %{__cmake_builddir}/rainbow-virtd-identity %{buildroot}%{_libexecdir}/%{name}/rainbow-virtd-identity
 install -m 755 %{__cmake_builddir}/rainbow-virtd-client %{buildroot}%{_bindir}/%{name}
+install -Dm 755 %{__cmake_builddir}/rust/release/librvd_libvirt_xml.so %{buildroot}%{_libdir}/librvd_libvirt_xml.so.0
 # Pre-rename compatibility, one release.
 ln -s %{name} %{buildroot}%{_bindir}/mytop-container-agent
 install -Dm 644 packaging/trust.conf %{buildroot}%{_datadir}/rainbow-virt-daemon/trust.conf
@@ -127,6 +133,7 @@ fi
 %dir %{_libexecdir}/%{name}
 %{_libexecdir}/%{name}/rainbow-virt-daemon
 %{_libexecdir}/%{name}/rainbow-virtd-identity
+%{_libdir}/librvd_libvirt_xml.so.0
 %dir %{_datadir}/rainbow-virt-daemon
 %{_datadir}/rainbow-virt-daemon/trust.conf
 %{_userunitdir}/%{name}.service

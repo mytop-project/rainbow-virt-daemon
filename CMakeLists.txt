@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(rainbow_virt_daemon LANGUAGES C)
+set(CMAKE_BUILD_RPATH_USE_ORIGIN OFF)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -23,13 +24,41 @@ pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET "json-c >= 0.15")
 # libxml2 for reading libvirt domain definitions, any release from 2.9 on.
 pkg_check_modules(LIBXML REQUIRED IMPORTED_TARGET "libxml-2.0 >= 2.9")
 
+# libvirt XML we did not write is read in Rust (tracker #1037 D-MAP3): rust/rvd-libvirt-xml, a shared library with a C
+# ABI that the daemon links dynamically. Cargo builds it; its one dependency, roxmltree, comes from the distribution's
+# crate registry in the package build.
+find_program(CARGO cargo REQUIRED)
+set(RVD_XML_DIR ${CMAKE_CURRENT_BINARY_DIR}/rust/release)
+set(RVD_XML_SO ${RVD_XML_DIR}/librvd_libvirt_xml.so)
+file(GLOB RVD_XML_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/rust/rvd-libvirt-xml/src/*.rs)
+add_custom_command(
+    OUTPUT ${RVD_XML_SO} ${RVD_XML_SO}.0
+    COMMAND ${CARGO} build --release --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/rust/rvd-libvirt-xml/Cargo.toml
+            --target-dir ${CMAKE_CURRENT_BINARY_DIR}/rust
+    COMMAND ${CMAKE_COMMAND} -E create_symlink librvd_libvirt_xml.so ${RVD_XML_SO}.0
+    DEPENDS ${RVD_XML_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/rust/rvd-libvirt-xml/Cargo.toml
+            ${CMAKE_CURRENT_SOURCE_DIR}/rust/rvd-libvirt-xml/build.rs
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    COMMENT "Building rvd-libvirt-xml with Cargo"
+    VERBATIM)
+add_custom_target(rvd_libvirt_xml_build ALL DEPENDS ${RVD_XML_SO})
+add_library(rvd_libvirt_xml SHARED IMPORTED GLOBAL)
+set_target_properties(rvd_libvirt_xml PROPERTIES IMPORTED_LOCATION ${RVD_XML_SO} IMPORTED_SONAME librvd_libvirt_xml.so.0)
+add_dependencies(rvd_libvirt_xml rvd_libvirt_xml_build)
+add_test(NAME rust_libvirt_xml COMMAND ${CARGO} test --release --manifest-path
+         ${CMAKE_CURRENT_SOURCE_DIR}/rust/rvd-libvirt-xml/Cargo.toml --target-dir ${CMAKE_CURRENT_BINARY_DIR}/rust
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+set_tests_properties(rust_libvirt_xml PROPERTIES TIMEOUT 300)
+
 add_library(rvd STATIC src/version.c src/request.c src/reply.c src/caller.c src/policy.c src/server.c src/events.c
             src/libvirt.c src/audit.c src/jobs.c src/compat.c src/inventory.c src/providers.c
             src/observe.c src/hostinfo.c src/libvirtcaps.c
             src/providersreport.c src/resources.c src/workers.c src/resourceplans.c src/clientverbs.c src/vmpreview.c src/vmdefine.c src/environments.c
             src/lifecycle.c)
 target_include_directories(rvd PUBLIC include)
-target_link_libraries(rvd PUBLIC PkgConfig::LIBVIRT PkgConfig::CRYPTO PkgConfig::JSONC PkgConfig::LIBXML Threads::Threads)
+target_link_libraries(rvd PUBLIC PkgConfig::LIBVIRT PkgConfig::CRYPTO PkgConfig::JSONC PkgConfig::LIBXML Threads::Threads
+                      rvd_libvirt_xml)
+add_dependencies(rvd rvd_libvirt_xml_build)
 
 add_executable(rainbow-virt-daemon src/main.c)
 target_link_libraries(rainbow-virt-daemon rvd)

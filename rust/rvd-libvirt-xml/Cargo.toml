@@ -1,0 +1,15 @@
+[package]
+name = "rvd-libvirt-xml"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Reads libvirt domain XML into rainbow-virtd's typed device tree (tracker #1037, J5; D-MAP3)"
+publish = false
+
+[lib]
+name = "rvd_libvirt_xml"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# No other dependencies. A range, so the distribution's packaged version builds it.
+roxmltree = ">=0.19, <0.22"
