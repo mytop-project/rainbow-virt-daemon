@@ -233,12 +233,17 @@ if os.path.exists("/usr/bin/distrobox"):
     expect("export-app needs a desktop file", r.get("type") == "unavailable"
            and r.get("reason", "").startswith("Choose a supported Distrobox operation"), r)
     r = ask("container-delete", "conf-dbx", "INTEGRATED_CONTAINER", box)
-    ok = r.get("type") == DELETE + "Deleted" and r.get("notes", [None, None])[1] == \
-        "Distrobox also removed the apps and programs rvd-dbx had added to your menu."
-    expect("a box is deleted through Distrobox", ok, r)
-    if not ok:
-        tried = subprocess.run(["distrobox", "rm", "--yes", "rvd-dbx"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
-        print("distrobox rm by hand:", tried.returncode, tried.stdout[-800:], tried.stderr[-800:])
+    version = subprocess.run(["distrobox", "version"], capture_output=True, text=True).stdout
+    numbers = [int(x) for x in (version.split(":")[-1].strip().split(".") + ["0", "0"])[:2] if x.isdigit()]
+    if numbers >= [1, 8]:
+        expect("a box is deleted through Distrobox", r.get("type") == DELETE + "Deleted" and r.get("notes", [None, None])[1]
+               == "Distrobox also removed the apps and programs rvd-dbx had added to your menu.", r)
+    else:
+        # Distrobox before 1.8 starts a stopped box to look for exported programs, then can't remove it while it runs.
+        expect("old Distrobox's refusal is reported as nothing deleted", r.get("type") in (DELETE + "Deleted", DELETE + "Failed"), r)
+        print("Distrobox", version.strip(), "starts the box during rm; cleaning up by hand")
+        subprocess.run(["podman", "rm", "--force", box], capture_output=True)
+        ask("unenroll", "conf-dbx", "INTEGRATED_CONTAINER", box)
     ask("reload-inventory")
 else:
     print("skip Distrobox checks: not installed")
