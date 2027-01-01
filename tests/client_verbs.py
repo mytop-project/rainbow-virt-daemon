@@ -74,6 +74,33 @@ expect("set-requirements replaces the rules in order",
        entries()["conf-box"].get("requiredGuarantees") == ["MEDIATED_FILES", "MEDIATED_CLIPBOARD"], entries())
 ask("set-requirements", "conf-box", "ROOTLESS_PODMAN", BOX)
 expect("no rules leaves the key out", "requiredGuarantees" not in entries()["conf-box"], entries())
+
+# environments (J5): one object for every provider
+r = ask("environments")
+envs = {e["id"]: e for e in r.get("environments", [])}
+box, vm = envs.get("conf-box", {}), envs.get("conf-vm", {})
+expect("environments lists the box and the VM", r.get("type") == "environments" and box and vm, r)
+expect("the box is a rootless Podman environment with no label yet",
+       box.get("provider", {}).get("id") == "podman:rootless" and box.get("label") is None and box.get("kind") == "standalone"
+       and box.get("state") in ("running", "stopped") and box.get("isolation", {}).get("class") == "Contained", box)
+expect("the VM is a session libvirt environment with its resources",
+       vm.get("provider", {}).get("id") == "libvirt:qemu:///session" and vm.get("isolation", {}).get("class") == "Separate computer"
+       and isinstance(vm.get("resources", {}).get("vcpus"), int) and isinstance(vm.get("resources", {}).get("memoryBytes"), int), vm)
+expect("later fields are present and empty", all(k in box and box[k] is None for k in ("template", "network", "provides", "grants"))
+       and box.get("notYetProvided", {}).get("grants") == "J5a", box)
+r = ask("environment-set", "conf-box", "label", "blue")
+expect("environment-set stores the label", r.get("type") == "environmentUpdated" and r.get("environment", {}).get("label") == "blue"
+       and entries()["conf-box"].get("environment", {}).get("label") == "blue", r)
+ask("environment-set", "conf-box", "tags", "work,web")
+r = ask("environment", "conf-box")
+expect("environment shows what was set", r.get("type") == "environment" and r.get("label") == "blue" and r.get("tags") == ["work", "web"], r)
+expect("environment-set refuses a colour that is not a label",
+       failed_with(ask("environment-set", "conf-box", "label", "pink"), "Use red, orange, yellow, green, grey, blue, purple or black"), None)
+expect("environment-set refuses a template before templates exist",
+       failed_with(ask("environment-set", "conf-box", "kind", "template"), "not available yet"), None)
+expect("environment refuses an unknown ID", failed_with(ask("environment", "conf-nothing"), "No enrolled environment with ID conf-nothing"), None)
+ask("environment-set", "conf-box", "label", "")
+ask("environment-set", "conf-box", "tags", "")
 expect("set-requirements refuses another runtime",
        failed_with(ask("set-requirements", "conf-box", "ROOTLESS_PODMAN", INTEGRATED),
                    "bound to a different runtime. Refresh the compartment list before changing its requirements."), None)

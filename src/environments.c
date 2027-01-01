@@ -1,0 +1,364 @@
+#define _GNU_SOURCE
+
+#include "rvd_environments.h"
+#include "rvd_inventory.h"
+#include "rvd_observe.h"
+
+#include <json-c/json.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+/* One environment object for every provider (tracker #1037, J5; #1008 section 5.1; #1039 section 5). Each provider is an
+ * adapter behind the same `describe` entry; nothing outside its adapter knows which provider it is. */
+
+typedef struct {
+    rvd_observation observation;
+    json_object *resources; /* owned; NULL when the provider reports none */
+    json_object *devices;   /* owned; NULL when the provider reports none */
+    int integrated;         /* the workload shares the user's home and session by design */
+} provider_view;
+
+typedef struct {
+    const char *provider; /* provider instance id */
+    void (*describe)(const rvd_compartment *c, provider_view *view);
+} provider_adapter;
+
+static json_object *int_or_null(int present, long long value)
+{
+    return present ? json_object_new_int64(value) : NULL;
+}
+
+/* ----- rootless Podman and integrated containers ----- */
+
+static void podman_resources(const rvd_compartment *c, provider_view *view)
+{
+    rvd_observation detail_observation;
+    rvd_podman_detail detail;
+    rvd_observe_podman_detail(c->instance, 3, &detail_observation, &detail);
+    if (detail_observation.reply != RVD_OBS_COMPLETED) {
+        return;
+    }
+    json_object *r = json_object_new_object();
+    json_object_object_add(r, "vcpus", NULL);
+    json_object_object_add(r, "maxVcpus", NULL);
+    json_object_object_add(r, "cpuShares", int_or_null(detail.has_cpu_shares && detail.cpu_shares > 0, detail.cpu_shares));
+    json_object_object_add(r, "memoryBytes", NULL);
+    json_object_object_add(r, "memoryLimitBytes", int_or_null(detail.has_memory && detail.memory > 0, detail.memory));
+    json_object_object_add(r, "disks", NULL);
+    view->resources = r;
+}
+
+static void describe_podman(const rvd_compartment *c, provider_view *view)
+{
+    rvd_observe_podman(c->instance, &view->observation);
+    podman_resources(c, view);
+}
+
+static void describe_integrated(const rvd_compartment *c, provider_view *view)
+{
+    rvd_observe_integrated(c->instance, &view->observation);
+    view->integrated = 1;
+    podman_resources(c, view);
+}
+
+/* ----- libvirt, session and system: one adapter, the connection is its parameter ----- */
+
+static void describe_libvirt(const char *uri, const rvd_compartment *c, provider_view *view)
+{
+    rvd_observe_vm(uri, c->instance, "", &view->observation);
+    char *config = malloc(65536);
+    if (config == NULL) {
+        return;
+    }
+    int length = rvd_vm_config(uri, c->id, c->instance, config, 65536);
+    json_object *report = length > 0 ? json_tokener_parse(config) : NULL;
+    free(config);
+    if (report == NULL) {
+        return;
+    }
+    json_object *type = NULL;
+    if (json_object_object_get_ex(report, "type", &type) && strcmp(json_object_get_string(type), "unavailable") == 0) {
+        json_object_put(report);
+        return;
+    }
+    json_object *r = json_object_new_object();
+    static const char *const FIELDS[] = {"vcpus", "maxVcpus", "memoryBytes", "maxMemoryBytes"};
+    for (size_t i = 0; i < 4; i++) {
+        json_object *v = NULL;
+        json_object_object_add(r, FIELDS[i], json_object_object_get_ex(report, FIELDS[i], &v) ? json_object_get(v) : NULL);
+    }
+    json_object_object_add(r, "cpuShares", NULL);
+    json_object_object_add(r, "memoryLimitBytes", NULL);
+    json_object *disks = NULL, *interfaces = NULL;
+    json_object_object_add(r, "disks", json_object_object_get_ex(report, "disks", &disks) ? json_object_get(disks) : NULL);
+    view->resources = r;
+    json_object *d = json_object_new_object();
+    json_object_object_add(d, "interfaces",
+                           json_object_object_get_ex(report, "interfaces", &interfaces) ? json_object_get(interfaces) : NULL);
+    view->devices = d;
+    json_object_put(report);
+}
+
+static void describe_session(const rvd_compartment *c, provider_view *view)
+{
+    describe_libvirt("qemu:///session", c, view);
+}
+
+static void describe_system(const rvd_compartment *c, provider_view *view)
+{
+    describe_libvirt("qemu:///system", c, view);
+}
+
+static const provider_adapter *adapter_for(rvd_kind kind)
+{
+    static const provider_adapter ADAPTERS[] = {
+        [RVD_KIND_ROOTLESS_PODMAN] = {"podman:rootless", describe_podman},
+        [RVD_KIND_LIBVIRT_QEMU_SESSION] = {"libvirt:qemu:///session", describe_session},
+        [RVD_KIND_LIBVIRT_QEMU_SYSTEM] = {"libvirt:qemu:///system", describe_system},
+        [RVD_KIND_INTEGRATED_CONTAINER] = {"podman:integrated", describe_integrated},
+    };
+    return (unsigned)kind < sizeof ADAPTERS / sizeof ADAPTERS[0] ? &ADAPTERS[kind] : NULL;
+}
+
+/* ----- the provider-neutral parts ----- */
+
+/* #1008 5.1 states from the provider's own word. */
+const char *rvd_environment_state(const char *provider_state)
+{
+    static const struct {
+        const char *provider;
+        const char *state;
+    } MAP[] = {
+        {"running", "running"},   {"blocked", "running"},   {"paused", "paused"},         {"shutoff", "stopped"},
+        {"exited", "stopped"},    {"created", "stopped"},   {"configured", "stopped"},    {"stopped", "stopped"},
+        {"dead", "stopped"},      {"shutting-down", "stopping"}, {"stopping", "stopping"}, {"removing", "stopping"},
+        {"crashed", "crashed"},   {"suspended", "suspended"}, {"initialized", "stopped"},
+    };
+    for (size_t i = 0; provider_state != NULL && i < sizeof MAP / sizeof MAP[0]; i++) {
+        if (strcmp(provider_state, MAP[i].provider) == 0) {
+            return MAP[i].state;
+        }
+    }
+    return "unknown";
+}
+
+/* The isolation class from evidence only (#1008 5.1, mediation 8.3 wording), never from names. */
+const char *rvd_environment_isolation(int observed, int separate_kernel, int integrated, int privileged)
+{
+    if (!observed) {
+        return "Unknown";
+    }
+    if (privileged) {
+        return "Administrator-level";
+    }
+    if (separate_kernel) {
+        return "Separate computer";
+    }
+    return integrated ? "Integrated" : "Contained";
+}
+
+static json_object *describe(const rvd_compartment *c)
+{
+    json_object *o = json_object_new_object();
+    json_object_object_add(o, "id", json_object_new_string(c->id));
+    json_object_object_add(o, "name", json_object_new_string(c->name));
+    const provider_adapter *adapter = adapter_for(c->kind);
+    json_object *provider = json_object_new_object();
+    json_object_object_add(provider, "id", json_object_new_string(adapter ? adapter->provider : "unknown"));
+    json_object_object_add(provider, "backend", json_object_new_string(rvd_kind_name(c->kind)));
+    json_object_object_add(o, "provider", provider);
+    json_object_object_add(o, "instanceId", json_object_new_string(c->instance));
+    json_object_object_add(o, "group", c->group[0] ? json_object_new_string(c->group) : NULL);
+
+    char fields[RVD_ENV_NOTES_BYTES * 6 + RVD_ENV_DESCRIPTION_BYTES * 6 + 1024];
+    if (rvd_environment_fields_json(&c->environment, fields, sizeof fields) > 0) {
+        json_object *f = json_tokener_parse(fields);
+        json_object_object_foreach(f, key, value)
+        {
+            json_object_object_add(o, key, json_object_get(value));
+        }
+        json_object_put(f);
+    }
+
+    provider_view view;
+    memset(&view, 0, sizeof view);
+    if (adapter != NULL) {
+        adapter->describe(c, &view);
+    }
+    const rvd_observation *obs = &view.observation;
+    int observed = obs->reply == RVD_OBS_COMPLETED && obs->observed;
+    json_object_object_add(o, "state", json_object_new_string(observed ? rvd_environment_state(obs->state) : "unknown"));
+    json_object_object_add(o, "providerState", observed && obs->state[0] ? json_object_new_string(obs->state) : NULL);
+
+    json_object *health = json_object_new_object();
+    if (observed) {
+        json_object_object_add(health, "status", json_object_new_string("ok"));
+        json_object_object_add(health, "reason", NULL);
+    } else {
+        json_object_object_add(health, "status", json_object_new_string("needs-attention"));
+        json_object_object_add(health, "reason",
+                               json_object_new_string(obs->reason[0] ? obs->reason : "The provider did not report this environment."));
+    }
+    json_object_object_add(o, "health", health);
+
+    json_object *isolation = json_object_new_object();
+    int privileged = rvd_residuals_has(&obs->residual, RVD_PRIVILEGED_CONTAINER) ||
+                     rvd_residuals_has(&obs->residual, RVD_HOST_NAMESPACES);
+    int integrated = view.integrated || rvd_residuals_has(&obs->residual, RVD_SHARED_HOME_DIRECTORY);
+    json_object_object_add(isolation, "class",
+                           json_object_new_string(rvd_environment_isolation(observed, obs->separate_kernel, integrated, privileged)));
+    json_object_object_add(isolation, "separateKernel", observed ? json_object_new_boolean(obs->separate_kernel) : NULL);
+    json_object *residual = json_object_new_array();
+    for (int i = 0; observed && i < obs->residual.count; i++) {
+        json_object *item = json_object_new_object();
+        json_object_object_add(item, "access", json_object_new_string(rvd_residual_name(obs->residual.items[i])));
+        json_object_object_add(item, "text", json_object_new_string(rvd_residual_text(obs->residual.items[i])));
+        json_object_array_add(residual, item);
+    }
+    json_object_object_add(isolation, "residualAccess", residual);
+    json_object_object_add(o, "isolation", isolation);
+
+    json_object_object_add(o, "resources", view.resources);
+    json_object_object_add(o, "devices", view.devices);
+
+    /* Filled by later jobs; present so clients can be written against the final shape. */
+    static const struct {
+        const char *field;
+        const char *job;
+    } LATER[] = {{"template", "J20"}, {"network", "J9"}, {"provides", "J19"}, {"owner", "J23"}, {"apps", "J24"},
+                 {"grants", "J5a"}};
+    json_object *later = json_object_new_object();
+    for (size_t i = 0; i < sizeof LATER / sizeof LATER[0]; i++) {
+        json_object_object_add(o, LATER[i].field, NULL);
+        json_object_object_add(later, LATER[i].field, json_object_new_string(LATER[i].job));
+    }
+    json_object_object_add(o, "notYetProvided", later);
+    return o;
+}
+
+static int emit(json_object *root, char *buf, size_t capacity)
+{
+    const char *text = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_NOSLASHESCAPE);
+    size_t n = strlen(text);
+    int result = n + 1 <= capacity ? (int)n : -1;
+    if (result >= 0) {
+        memcpy(buf, text, n + 1);
+    }
+    json_object_put(root);
+    return result;
+}
+
+static int failure(char *buf, size_t capacity, const char *format, ...)
+{
+    char reason[600];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(reason, sizeof reason, format, args);
+    va_end(args);
+    json_object *o = json_object_new_object();
+    json_object_object_add(o, "type", json_object_new_string("failed"));
+    json_object_object_add(o, "reason", json_object_new_string(reason));
+    return emit(o, buf, capacity);
+}
+
+static rvd_inventory *read_inventory(char *reason, size_t size)
+{
+    rvd_inventory *inventory = calloc(1, sizeof *inventory);
+    if (inventory == NULL) {
+        snprintf(reason, size, "Could not read the compartment inventory");
+        return NULL;
+    }
+    if (rvd_inventory_read_present((unsigned)geteuid(), inventory, reason, size) != 0) {
+        free(inventory);
+        return NULL;
+    }
+    return inventory;
+}
+
+int rvd_environments_reply(char *buf, size_t capacity)
+{
+    char reason[1200];
+    rvd_inventory *inventory = read_inventory(reason, sizeof reason);
+    if (inventory == NULL) {
+        return failure(buf, capacity, "%s", reason);
+    }
+    json_object *root = json_object_new_object();
+    json_object_object_add(root, "type", json_object_new_string("environments"));
+    json_object *list = json_object_new_array();
+    for (size_t i = 0; i < inventory->count; i++) {
+        json_object_array_add(list, describe(&inventory->entries[i]));
+    }
+    json_object_object_add(root, "environments", list);
+    free(inventory);
+    int length = emit(root, buf, capacity);
+    return length >= 0 ? length : failure(buf, capacity, "The environment list exceeded the reply limit.");
+}
+
+int rvd_environment_reply(const char *id, char *buf, size_t capacity)
+{
+    if (!rvd_inventory_valid_id(id)) {
+        return failure(buf, capacity, "Use a lowercase environment ID of up to 64 characters");
+    }
+    char reason[1200];
+    rvd_inventory *inventory = read_inventory(reason, sizeof reason);
+    if (inventory == NULL) {
+        return failure(buf, capacity, "%s", reason);
+    }
+    json_object *found = NULL;
+    for (size_t i = 0; i < inventory->count && found == NULL; i++) {
+        if (strcmp(inventory->entries[i].id, id) == 0) {
+            found = describe(&inventory->entries[i]);
+        }
+    }
+    free(inventory);
+    if (found == NULL) {
+        return failure(buf, capacity, "No enrolled environment with ID %s", id);
+    }
+    json_object_object_add(found, "type", json_object_new_string("environment"));
+    int length = emit(found, buf, capacity);
+    return length >= 0 ? length : failure(buf, capacity, "The environment exceeded the reply limit.");
+}
+
+typedef struct {
+    const char *id, *field, *value;
+    rvd_environment_fields result;
+} set_request;
+
+static int set_edit(rvd_inventory *inventory, void *context, char *reason, size_t size)
+{
+    set_request *r = context;
+    for (size_t i = 0; i < inventory->count; i++) {
+        if (strcmp(inventory->entries[i].id, r->id) == 0) {
+            if (rvd_environment_set_field(&inventory->entries[i].environment, r->field, r->value, reason, size) != 0) {
+                return -1;
+            }
+            r->result = inventory->entries[i].environment;
+            return 0;
+        }
+    }
+    snprintf(reason, size, "No enrolled environment with ID %s", r->id);
+    return -1;
+}
+
+int rvd_environment_set_reply(const char *id, const char *field, const char *value, char *buf, size_t capacity)
+{
+    if (!rvd_inventory_valid_id(id)) {
+        return failure(buf, capacity, "Use a lowercase environment ID of up to 64 characters");
+    }
+    set_request r = {id, field, value, {0}};
+    char reason[1200];
+    if (rvd_inventory_update((unsigned)geteuid(), 0, set_edit, &r, reason, sizeof reason) != 0) {
+        return failure(buf, capacity, "%s", reason);
+    }
+    char fields[RVD_ENV_NOTES_BYTES * 6 + RVD_ENV_DESCRIPTION_BYTES * 6 + 1024];
+    json_object *o = json_object_new_object();
+    json_object_object_add(o, "type", json_object_new_string("environmentUpdated"));
+    json_object_object_add(o, "id", json_object_new_string(id));
+    json_object_object_add(o, "field", json_object_new_string(field));
+    json_object_object_add(o, "environment",
+                           rvd_environment_fields_json(&r.result, fields, sizeof fields) > 0 ? json_tokener_parse(fields) : NULL);
+    return emit(o, buf, capacity);
+}

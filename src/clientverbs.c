@@ -2,6 +2,7 @@
 
 #include "rvd_clientverbs.h"
 #include "rvd_hostinfo.h"
+#include "rvd_environments.h"
 #include "rvd_inventory.h"
 #include "rvd_observe.h"
 #include "rvd_providers.h"
@@ -4200,12 +4201,46 @@ static int vm_define(const arguments *a, output *out)
     return out->used;
 }
 
+/* The provider-neutral environment object (tracker #1037, J5). */
+static int environments_verb(arguments *a, output *out)
+{
+    if (a->argc != 1) {
+        return failed(out, "Usage: rainbow-virtd environments");
+    }
+    int length = rvd_environments_reply(out->buf, out->capacity);
+    out->used = length;
+    return length;
+}
+
+static int environment_verb(arguments *a, output *out)
+{
+    if (a->argc != 2) {
+        return failed(out, "Usage: rainbow-virtd environment ID");
+    }
+    int length = rvd_environment_reply(a->argv[1], out->buf, out->capacity);
+    out->used = length;
+    return length;
+}
+
+static int environment_set_verb(arguments *a, output *out)
+{
+    if (a->argc != 4) {
+        return failed(out, "Usage: rainbow-virtd environment-set ID FIELD VALUE");
+    }
+    int length = rvd_environment_set_reply(a->argv[1], a->argv[2], a->argv[3], out->buf, out->capacity);
+    out->used = length;
+    return length;
+}
+
 static const struct {
     const char *name;
     verb_handler handler;
 } VERBS[] = {
     {"enroll", enroll},
     {"unenroll", unenroll},
+    {"environments", environments_verb},
+    {"environment", environment_verb},
+    {"environment-set", environment_set_verb},
     {"set-requirements", set_requirements},
     {"check-inventory", check_inventory},
     {"discover", discover},

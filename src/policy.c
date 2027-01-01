@@ -6,7 +6,7 @@
 
 /* Read-only commands any program of the user may run. */
 static const char *const READ_ONLY[] = {"daemon-capabilities", "host-capabilities", "info", "compartments",
-                                        "compartment-statuses"};
+                                        "compartment-statuses", "environments", "environment"};
 
 static int first_word_is(const char *command, const char *word)
 {
