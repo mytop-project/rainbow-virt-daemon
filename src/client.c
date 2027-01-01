@@ -13,6 +13,7 @@
  * provider failure or an unknown outcome. */
 
 #include "rvd_clientverbs.h"
+#include "rvd_inventory.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -123,6 +124,22 @@ int main(int argc, char **argv)
         fprintf(stderr, "Usage: rainbow-virtd-client [--socket PATH] VERB [ARGUMENT]...\n");
         return 1;
     }
+    /* The viewer's lease check (view-compartment.py): silent, exit 0 for the current execution, 2 when it is gone. */
+    int execution_check = strcmp(argv[first], "compartment-execution-current") == 0;
+    if (execution_check) {
+        char reason[1100];
+        rvd_kind kind;
+        const char *why = argc - first != 4 ? "Specify one compartment ID, VM UUID, and execution ID"
+                          : !rvd_inventory_valid_id(argv[first + 1]) ? "Use a lowercase compartment ID of up to 64 characters"
+                          : rvd_inventory_runtime("LIBVIRT_QEMU_SESSION", argv[first + 2], &kind, reason, sizeof reason) != 0 ? reason
+                          : strlen(argv[first + 3]) != 64 || strspn(argv[first + 3], "0123456789abcdef") != 64
+                              ? "Use the full execution ID from the previous report"
+                              : NULL;
+        if (why != NULL) {
+            fprintf(stderr, "rainbow-virtd: %s\n", why);
+            return 1;
+        }
+    }
     static char request[MAX_REQUEST + 1];
     size_t used = 0;
     int ok = append(request, &used, sizeof request, argv[first], strlen(argv[first])) == 0;
@@ -169,6 +186,16 @@ int main(int argc, char **argv)
     close(fd);
     size_t length = ntohl(reply_header[0]);
     reply[length] = '\0';
+    if (execution_check) {
+        if (strcmp(reply, "current") == 0) {
+            return 0;
+        }
+        if (strcmp(reply, "unavailable") == 0) {
+            return 2;
+        }
+        fprintf(stderr, "rainbow-virtd: The container agent did not confirm the VM execution\n");
+        return 4;
+    }
     json_object *root = json_tokener_parse(reply);
     json_object *error = NULL, *type = NULL, *reason = NULL;
     if (root != NULL && json_object_is_type(root, json_type_object) && json_object_object_get_ex(root, "error", &error)) {
