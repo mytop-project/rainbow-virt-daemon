@@ -31,7 +31,8 @@
 #define FRAMED_IDLE_MS 300000
 /* Connections served at once. The listener is not polled while all are in use, so later callers wait in the backlog. */
 #define MAX_CONNECTIONS 64
-#define LINE_REPLY_LIMIT (4 * 1024 * 1024)
+/* Large enough for the Kotlin display preview: an 8 MiB image in base64 with its reply (MAX_DISPLAY_REPLY_BYTES). */
+#define LINE_REPLY_LIMIT (16 * 1024 * 1024)
 #define FRAME_HEADER 8
 /* A subscriber whose unsent output passes this gets no more events until it catches up (events wait in the journal;
  * if they leave it meanwhile the subscriber gets a reset). */

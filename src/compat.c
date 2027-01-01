@@ -6,6 +6,7 @@
 #include "rvd_lifecycle.h"
 #include "rvd_observe.h"
 #include "rvd_resourceplans.h"
+#include "rvd_vmpreview.h"
 #include "rvd_clientverbs.h"
 #include "rvd_providers.h"
 
@@ -1344,28 +1345,92 @@ static int vm_config(const char *command, int protocol, output *out)
     return length;
 }
 
-/* compartment-display and compartment-console: the refusals; a capture is J4d. */
+/* compartment-display and compartment-console (LibvirtDisplayPreview.kt, LibvirtSerialConsole.kt): a capture bound to
+ * the VM's activation, in one of the two preview slots and the runtime's operation slot. */
 static int vm_preview(const char *command, int protocol, output *out)
 {
+    int display = starts_with(command, "compartment-display ");
+    if (rvd_preview_acquire() != 0) {
+        unavailable_reply(out, "Two VM captures are in progress. Wait a moment and try again.");
+        return out->used;
+    }
     char fields[3][232];
     const char *expected, *refusal = NULL;
     const rvd_compartment *c = selected_vm(arguments_of(command), protocol, &expected, fields, &refusal);
     if (c == NULL) {
         unavailable_reply(out, refusal);
+        rvd_preview_release();
         return out->used;
     }
-    char execution[65];
-    int domain_id;
-    rvd_vm_execution(libvirt_uri(c->kind), c->instance, execution, &domain_id);
+    if (rvd_operation_begin(c->instance) != 0) {
+        unavailable_reply(out, "A libvirt QEMU operation is already running. Try again after it completes");
+        rvd_preview_release();
+        return out->used;
+    }
+    const char *uri = libvirt_uri(c->kind);
+    char execution[65], after[65];
+    int domain_id, after_id;
+    rvd_vm_execution(uri, c->instance, execution, &domain_id);
+    char reason[200] = "";
     if (execution[0] == '\0') {
-        unavailable_reply(out, "Could not verify the active VM execution. Refresh its status.");
+        snprintf(reason, sizeof reason, "Could not verify the active VM execution. Refresh its status.");
+    } else if (expected != NULL && strcmp(expected, execution) != 0) {
+        snprintf(reason, sizeof reason, "%s", RVD_EXECUTION_CHANGED);
+    }
+    rvd_vm_image image = {{0}, NULL, 0};
+    char console[1024];
+    size_t console_length = 0;
+    int code = RVD_PREVIEW_FAILED;
+    if (reason[0] == '\0') {
+        code = display ? rvd_vm_screenshot(uri, c->instance, domain_id, &image, reason, sizeof reason)
+                       : rvd_vm_console(uri, c->instance, domain_id, console, &console_length, reason, sizeof reason);
+        if (code == RVD_PREVIEW_EXECUTION_CHANGED) {
+            snprintf(reason, sizeof reason, "%s", RVD_EXECUTION_CHANGED);
+        } else if (code == RVD_PREVIEW_OK) {
+            rvd_vm_execution(uri, c->instance, after, &after_id);
+            if (strcmp(after, execution) != 0 || after_id != domain_id) {
+                code = RVD_PREVIEW_EXECUTION_CHANGED;
+                snprintf(reason, sizeof reason, "%s", RVD_EXECUTION_CHANGED);
+            }
+        }
+    }
+    rvd_operation_end(c->instance);
+    rvd_preview_release();
+    if (code != RVD_PREVIEW_OK) {
+        free(image.data);
+        unavailable_reply(out, reason);
         return out->used;
     }
-    if (expected != NULL && strcmp(expected, execution) != 0) {
-        unavailable_reply(out, RVD_EXECUTION_CHANGED);
+    char *encoded = display ? rvd_base64(image.data, image.length) : rvd_base64((unsigned char *)console, console_length);
+    free(image.data);
+    if (encoded == NULL) {
+        unavailable_reply(out, display ? "Could not capture the active VM display. See the service log."
+                                       : "Could not read a safe serial console from the active VM. See the service log.");
         return out->used;
     }
-    return RVD_COMPAT_NOT_PORTED;
+    /* the image is asked once, into the whole reply limit (workers.c); one that still does not fit is refused, as the
+     * Kotlin daemon refused one over its own limit */
+    if (strlen(encoded) + 1024 > out->capacity) {
+        free(encoded);
+        unavailable_reply(out, "The VM display exceeded the 8 MiB preview limit");
+        return out->used;
+    }
+    put(out, "{\"type\":\"captured\",\"compartmentId\":");
+    put_string(out, c->id);
+    put(out, ",\"instanceId\":");
+    put_string(out, c->instance);
+    if (display) {
+        put(out, ",\"mimeType\":");
+        put_string(out, image.mime);
+        put(out, ",\"imageBase64\":\"%s\"", encoded);
+    } else {
+        put(out, ",\"outputBase64\":\"%s\"", encoded);
+    }
+    put(out, ",\"executionId\":");
+    put_string(out, execution);
+    put(out, "}");
+    free(encoded);
+    return out->used;
 }
 
 static int execution_current(const char *command, int protocol, output *out)

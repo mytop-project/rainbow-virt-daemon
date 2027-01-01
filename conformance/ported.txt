@@ -71,3 +71,11 @@ vm/inspect-after-unbound-force-stop
 box/resources-running
 box/cpu-plan-running
 box/memory-plan-unlimited
+vm/display
+vm/console
+vm/execution-current
+vm/pause-bound
+vm/resume-bound
+vm/force-stop-bound
+vm/inspect-stopped
+vm/desktop-snapshot-events
