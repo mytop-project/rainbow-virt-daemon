@@ -248,6 +248,51 @@ if os.path.exists("/usr/bin/distrobox"):
 else:
     print("skip Distrobox checks: not installed")
 
+# Compose, Docker compatibility and the Podman socket
+r = ask("compose-projects")
+expect("compose-projects lists projects", r.get("type") == "projects" and isinstance(r.get("projects"), list), r)
+expect("compose-enroll names a missing project",
+       failed_with(ask("compose-enroll", "no-such-project", "--dry-run"), "No Compose project named no-such-project has containers"), None)
+r = ask("docker-compat")
+expect("docker-compat reports the sockets", [s["provider"] for s in r.get("sockets", [])]
+       == ["ROOTLESS_PODMAN", "ROOTLESS_DOCKER", "ROOTFUL_PODMAN", "ROOTFUL_DOCKER"] and "steps" in r, r)
+r = ask("podman-socket", "status")
+expect("podman-socket status answers", set(r) == {"enabled", "active"}, r)
+CONTEXT = "dev.droidtop.shared.containers.agent.ContextInstallReply."
+r = ask("docker-context", "install", "rvd-test")
+again = ask("docker-context", "install", "rvd-test")
+expect("docker-context writes the context once", r.get("type") == CONTEXT + "Installed"
+       and again.get("type") == CONTEXT + "AlreadyInstalled" and again.get("useCommand") == "docker context use rvd-test"
+       and json.load(open(r["path"]))["Endpoints"]["docker"]["Host"].endswith("/podman/podman.sock"), [r, again])
+expect("docker-context checks the name", ask("docker-context", "install", "Bad")
+       == {"type": CONTEXT + "Refused", "reason": "Use a lowercase context name"}, None)
+
+# container snapshots, metrics and events
+SNAP = "dev.droidtop.shared.containers.agent.SnapshotReply."
+r = ask("snapshot-create", "conf-box", "first")
+expect("snapshot-create commits the box", r.get("type") == SNAP + "Created"
+       and r["snapshot"]["detail"] == "localhost/mytop-snapshots/conf-box:first", r)
+r = ask("snapshot-list", "conf-box")
+expect("snapshot-list shows it", r.get("type") == SNAP + "Listed" and [s["name"] for s in r.get("snapshots", [])] == ["first"]
+       and isinstance(r["snapshots"][0]["createdEpochSeconds"], int), r)
+expect("a used snapshot name is refused", ask("snapshot-create", "conf-box", "first")
+       == {"type": SNAP + "Refused", "reason": "A snapshot named first already exists; choose another name"}, None)
+expect("a container snapshot is not reverted", failed_with(ask("snapshot-revert", "conf-box", "first", "--confirm"),
+                                                           "Podman snapshots are images"), None)
+r = ask("snapshot-delete", "conf-box", "first")
+expect("snapshot-delete removes it", r == {"type": SNAP + "Done", "message": "Removed localhost/mytop-snapshots/conf-box:first"}, r)
+expect("deleting it again is refused", ask("snapshot-delete", "conf-box", "first")
+       == {"type": SNAP + "Refused", "reason": "No snapshot named first"}, None)
+METRICS = "dev.droidtop.shared.containers.agent.MetricsReply."
+r = ask("compartment-metrics")
+ids = [m["compartmentId"] for m in r.get("readings", [])] + r.get("unavailable", [])
+expect("compartment-metrics accounts for every workload", r.get("type") == METRICS + "Metrics"
+       and sorted(ids) == sorted(entries()), r)
+r = ask("compartment-events", "3600")
+expect("compartment-events lists the box's events", r.get("type") == METRICS + "Events"
+       and any(e["compartmentId"] == "conf-box" for e in r.get("events", [])), r)
+expect("compartment-events checks the window", failed_with(ask("compartment-events", "0"), "Use 1 to 86400 seconds"), None)
+
 if failures:
     print("%d failed: %s" % (len(failures), ", ".join(failures)))
     sys.exit(1)

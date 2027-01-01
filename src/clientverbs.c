@@ -79,6 +79,20 @@ static void put_nullable(output *out, const char *text)
     }
 }
 
+static void trim_in_place(char *text)
+{
+    char *start = text;
+    while (*start == ' ' || *start == '\n' || *start == '\t' || *start == '\r') {
+        start++;
+    }
+    size_t n = strlen(start);
+    while (n > 0 && (start[n - 1] == ' ' || start[n - 1] == '\n' || start[n - 1] == '\t' || start[n - 1] == '\r')) {
+        n--;
+    }
+    memmove(text, start, n);
+    text[n] = '\0';
+}
+
 static int failed(output *out, const char *format, ...)
 {
     char reason[1200];
@@ -3164,6 +3178,589 @@ static int podman_socket(const arguments *a, output *out)
     return out->used;
 }
 
+/* ----- container snapshots (Kotlin PodmanSnapshots) ----- */
+
+#define SNAPSHOT_REPLY "dev.droidtop.shared.containers.agent.SnapshotReply."
+#define SNAPSHOT_REPOSITORY "localhost/mytop-snapshots"
+
+static int snapshot_label(const char *label)
+{
+    size_t n = strlen(label);
+    return n >= 1 && n <= 63 && ((label[0] >= 'a' && label[0] <= 'z') || (label[0] >= '0' && label[0] <= '9')) &&
+           strspn(label, "abcdefghijklmnopqrstuvwxyz0123456789._-") == n;
+}
+
+static int snapshot_simple(output *out, const char *type, const char *key, const char *text)
+{
+    out->used = 0;
+    put(out, "{\"type\":\"" SNAPSHOT_REPLY "%s\",\"%s\":", type, key);
+    put_string(out, text);
+    put(out, "}");
+    return out->used;
+}
+
+typedef struct {
+    char name[64];
+    long long created;
+    int has_created;
+    char detail[300];
+} snapshot_info;
+
+static int compare_snapshots(const void *a, const void *b)
+{
+    return strcmp(((const snapshot_info *)a)->name, ((const snapshot_info *)b)->name);
+}
+
+/* Runs `podman ARGS` for an image operation (600 s, 64 KiB). Returns the rvd_run result. */
+static int podman_image(char **args, char *text, size_t capacity, size_t *used, int *code)
+{
+    char *argv[16] = {"/usr/bin/podman", "--remote=false"};
+    size_t n = 2;
+    for (size_t i = 0; args[i] != NULL && n < 15; i++) {
+        argv[n++] = args[i];
+    }
+    argv[n] = NULL;
+    return rvd_run(argv, 600000, text, capacity, used, code);
+}
+
+static size_t existing_snapshots(const char *compartment, snapshot_info *list, size_t max)
+{
+    char filter[200];
+    snprintf(filter, sizeof filter, "reference=" SNAPSHOT_REPOSITORY "/%s", compartment);
+    char *args[] = {"images", "--filter", filter, "--format", "json", NULL};
+    static _Thread_local char text[64 * 1024 + 1];
+    size_t used = 0;
+    int code = -1;
+    if (podman_image(args, text, 64 * 1024, &used, &code) != RVD_RUN_OK || code != 0) {
+        return 0;
+    }
+    text[used] = '\0';
+    json_object *root = json_tokener_parse(text);
+    if (root == NULL || !json_object_is_type(root, json_type_array)) {
+        json_object_put(root);
+        return 0;
+    }
+    char prefix[200];
+    snprintf(prefix, sizeof prefix, SNAPSHOT_REPOSITORY "/%s:", compartment);
+    size_t plen = strlen(prefix), count = 0;
+    for (size_t i = 0; i < json_object_array_length(root); i++) {
+        json_object *image = json_object_array_get_idx(root, i), *names = NULL, *created = NULL;
+        if (!json_object_is_type(image, json_type_object) || !json_object_object_get_ex(image, "Names", &names) ||
+            !json_object_is_type(names, json_type_array)) {
+            continue;
+        }
+        int has_created = json_object_object_get_ex(image, "Created", &created) && json_object_is_type(created, json_type_int);
+        for (size_t k = 0; k < json_object_array_length(names) && count < max; k++) {
+            json_object *name = json_object_array_get_idx(names, k);
+            const char *text_name = json_object_is_type(name, json_type_string) ? json_object_get_string(name) : "";
+            if (strncmp(text_name, prefix, plen) != 0 || !snapshot_label(text_name + plen)) {
+                continue;
+            }
+            snapshot_info *info = &list[count++];
+            snprintf(info->name, sizeof info->name, "%s", text_name + plen);
+            snprintf(info->detail, sizeof info->detail, "%s%s", prefix, info->name);
+            info->has_created = has_created;
+            info->created = has_created ? json_object_get_int64(created) : 0;
+        }
+    }
+    json_object_put(root);
+    qsort(list, count, sizeof *list, compare_snapshots);
+    return count;
+}
+
+static int snapshots(const arguments *a, output *out)
+{
+    const char *verb = a->argv[0] + strlen("snapshot-");
+    int needs_name = strcmp(verb, "list") != 0;
+    int revert = strcmp(verb, "revert") == 0;
+    int confirm = revert && a->argc > 0 && strcmp(a->argv[a->argc - 1], "--confirm") == 0;
+    size_t positional = a->argc - (confirm ? 1 : 0);
+    if (positional != (needs_name ? 3u : 2u)) {
+        return failed(out, "Usage: rainbow-virtd %s COMPARTMENT_ID%s%s", a->argv[0], needs_name ? " NAME" : "",
+                      revert ? " --confirm" : "");
+    }
+    const char *refusal = editing_user();
+    if (refusal != NULL) {
+        return failed(out, "%s", refusal);
+    }
+    rvd_inventory *inventory = calloc(1, sizeof *inventory);
+    char reason[1100];
+    if (inventory == NULL || rvd_inventory_read_present(getuid(), inventory, reason, sizeof reason) != 0) {
+        free(inventory);
+        return failed(out, "%s", inventory ? reason : "Could not read the compartment inventory");
+    }
+    rvd_compartment c;
+    memset(&c, 0, sizeof c);
+    int found = 0;
+    for (size_t i = 0; i < inventory->count; i++) {
+        if (strcmp(inventory->entries[i].id, a->argv[1]) == 0) {
+            c = inventory->entries[i];
+            found = 1;
+        }
+    }
+    free(inventory);
+    if (!found) {
+        return failed(out, "No compartment with ID %s", a->argv[1]);
+    }
+    const char *label = needs_name ? a->argv[2] : "";
+    if (!podman_family(c.kind)) {
+        return failed(out, "VM snapshots are not available in the native daemon yet (tracker #1037, J4d)");
+    }
+    if (revert) {
+        return failed(out, "Podman snapshots are images: create a new container from the snapshot instead of reverting");
+    }
+    snapshot_info list[64];
+    if (strcmp(verb, "list") == 0) {
+        size_t count = existing_snapshots(c.id, list, 64);
+        put(out, "{\"type\":\"" SNAPSHOT_REPLY "Listed\",\"snapshots\":[");
+        for (size_t i = 0; i < count; i++) {
+            put(out, "%s{\"name\":\"%s\",\"createdEpochSeconds\":", i ? "," : "", list[i].name);
+            if (list[i].has_created) {
+                put(out, "%lld", list[i].created);
+            } else {
+                put(out, "null");
+            }
+            put(out, ",\"detail\":\"%s\"}", list[i].detail);
+        }
+        put(out, "]}");
+        return out->used;
+    }
+    if (!snapshot_label(label)) {
+        return snapshot_simple(out, "Refused", "reason", "Use a snapshot name of lowercase letters, digits, dots, dashes or underscores");
+    }
+    char image[200], message[300];
+    snprintf(image, sizeof image, SNAPSHOT_REPOSITORY "/%s:%s", c.id, label);
+    size_t count = existing_snapshots(c.id, list, 64);
+    int exists = 0;
+    for (size_t i = 0; i < count; i++) {
+        exists |= strcmp(list[i].name, label) == 0;
+    }
+    char text[4097];
+    size_t used = 0;
+    int code = -1;
+    if (strcmp(verb, "create") == 0) {
+        if (exists) {
+            snprintf(message, sizeof message, "A snapshot named %s already exists; choose another name", label);
+            return snapshot_simple(out, "Refused", "reason", message);
+        }
+        char *args[] = {"commit", "--pause=true", "--quiet", "--", c.instance, image, NULL};
+        if (podman_image(args, text, 4096, &used, &code) != RVD_RUN_OK) {
+            return snapshot_simple(out, "Failed", "reason", "Could not run Podman");
+        }
+        if (code != 0) {
+            return snapshot_simple(out, "Failed", "reason", "Podman could not commit the container. Check that it still exists.");
+        }
+        put(out, "{\"type\":\"" SNAPSHOT_REPLY "Created\",\"snapshot\":{\"name\":\"%s\",\"createdEpochSeconds\":null,\"detail\":\"%s\"},"
+                 "\"notes\":[\"Holds the container's filesystem layers only: not bind mounts, volumes, the running process or memory.\","
+                 "\"Restore by creating a new container from %s; the enrolled container is not rolled back.\"]}",
+            label, image, image);
+        return out->used;
+    }
+    if (!exists) {
+        snprintf(message, sizeof message, "No snapshot named %s", label);
+        return snapshot_simple(out, "Refused", "reason", message);
+    }
+    char *args[] = {"rmi", "--", image, NULL};
+    if (podman_image(args, text, 4096, &used, &code) != RVD_RUN_OK) {
+        return snapshot_simple(out, "Failed", "reason", "Could not run Podman");
+    }
+    if (code != 0) {
+        return snapshot_simple(out, "Failed", "reason", "Podman could not remove the snapshot image. A container may still use it.");
+    }
+    snprintf(message, sizeof message, "Removed %s", image);
+    return snapshot_simple(out, "Done", "message", message);
+}
+
+/* ----- compartment-metrics and compartment-events (Kotlin WorkloadObserver) ----- */
+
+#define METRICS_REPLY "dev.droidtop.shared.containers.agent.MetricsReply."
+
+typedef struct {
+    char id[65];
+    int has_cpu, has_time, has_memory, has_pids;
+    double cpu;
+    long long time_ns, memory, pids;
+} metric;
+
+static int compare_metrics(const void *a, const void *b)
+{
+    return strcmp(((const metric *)a)->id, ((const metric *)b)->id);
+}
+
+static const char *json_text(json_object *object, const char *a, const char *b)
+{
+    json_object *v = NULL;
+    if (!json_object_object_get_ex(object, a, &v) && (b == NULL || !json_object_object_get_ex(object, b, &v))) {
+        return NULL;
+    }
+    if (v == NULL || json_object_is_type(v, json_type_null) || json_object_is_type(v, json_type_object) ||
+        json_object_is_type(v, json_type_array)) {
+        return NULL;
+    }
+    return json_object_get_string(v);
+}
+
+/* "12.5%", 12.5 and "--" to a number (Kotlin parsePercent). */
+static int parse_percent(const char *text, double *out)
+{
+    if (text == NULL) {
+        return 0;
+    }
+    char copy[64];
+    snprintf(copy, sizeof copy, "%s", text);
+    trim_in_place(copy);
+    size_t n = strlen(copy);
+    if (n > 0 && copy[n - 1] == '%') {
+        copy[--n] = '\0';
+    }
+    char *end;
+    double v = strtod(copy, &end);
+    if (n == 0 || *end != '\0' || !(v >= 0.0) || v != v || v > 1e308) {
+        return 0;
+    }
+    *out = v;
+    return 1;
+}
+
+/* The first size of "1.2MB / 8GB" in bytes (Kotlin parseUsedBytes). */
+static int parse_used_bytes(const char *text, long long *out)
+{
+    if (text == NULL) {
+        return 0;
+    }
+    char first[64];
+    snprintf(first, sizeof first, "%.*s", (int)strcspn(text, "/"), text);
+    trim_in_place(first);
+    size_t digits = strspn(first, "0123456789");
+    if (digits == 0) {
+        return 0;
+    }
+    size_t i = digits;
+    if (first[i] == '.') {
+        size_t more = strspn(first + i + 1, "0123456789");
+        if (more == 0) {
+            return 0;
+        }
+        i += 1 + more;
+    }
+    double number = strtod(first, NULL);
+    while (first[i] == ' ' || first[i] == '\t') {
+        i++;
+    }
+    char unit[8] = "";
+    size_t letters = strspn(first + i, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+    if (first[i + letters] != '\0' || letters >= sizeof unit) {
+        return 0;
+    }
+    for (size_t k = 0; k < letters; k++) {
+        char ch = first[i + k];
+        unit[k] = (char)(ch >= 'A' && ch <= 'Z' ? ch - 'A' + 'a' : ch);
+    }
+    unit[letters] = '\0';
+    static const struct {
+        const char *name;
+        double factor;
+    } UNITS[] = {{"", 1}, {"b", 1}, {"kb", 1e3}, {"mb", 1e6}, {"gb", 1e9}, {"tb", 1e12},
+                 {"kib", 1024.0}, {"mib", 1048576.0}, {"gib", 1073741824.0}, {"tib", 1099511627776.0}};
+    for (size_t k = 0; k < sizeof UNITS / sizeof UNITS[0]; k++) {
+        if (strcmp(unit, UNITS[k].name) == 0) {
+            double bytes = number * UNITS[k].factor;
+            if (!(bytes < 9.2e18)) {
+                return 0;
+            }
+            *out = (long long)bytes;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int compartment_metrics(const arguments *a, output *out)
+{
+    if (a->argc > 2) {
+        return failed(out, "Usage: rainbow-virtd compartment-metrics");
+    }
+    const char *refusal = editing_user();
+    if (refusal != NULL) {
+        return failed(out, "%s", refusal);
+    }
+    rvd_inventory *inv = calloc(1, sizeof *inv);
+    metric *readings = calloc(RVD_INVENTORY_MAX * 2, sizeof *readings);
+    char missing[RVD_INVENTORY_MAX * 2][65];
+    size_t reading_count = 0, missing_count = 0;
+    char reason[1100];
+    int length;
+    if (inv == NULL || readings == NULL) {
+        length = failed(out, "Could not read the compartment inventory");
+        goto done;
+    }
+    if (rvd_inventory_read_present(getuid(), inv, reason, sizeof reason) != 0) {
+        length = failed(out, "%s", reason);
+        goto done;
+    }
+    /* Podman-family containers, with one podman stats call */
+    char *args[RVD_INVENTORY_MAX + 8] = {"stats", "--no-stream", "--format", "json", "--"};
+    size_t argc = 5, podman_count = 0;
+    for (size_t i = 0; i < inv->count; i++) {
+        if (podman_family(inv->entries[i].kind)) {
+            args[argc++] = inv->entries[i].instance;
+            podman_count++;
+        }
+    }
+    args[argc] = NULL;
+    if (podman_count > 0) {
+        char *argv[RVD_INVENTORY_MAX + 10] = {"/usr/bin/podman", "--remote=false"};
+        for (size_t i = 0; i <= argc; i++) {
+            argv[i + 2] = args[i];
+        }
+        size_t capacity = 512 * 1024, used = 0;
+        char *text = malloc(capacity + 1);
+        int code = -1;
+        json_object *root = NULL;
+        if (text != NULL && rvd_run(argv, 30000, text, capacity, &used, &code) == RVD_RUN_OK && code == 0) {
+            text[used] = '\0';
+            root = json_tokener_parse(text);
+        }
+        free(text);
+        if (root == NULL || !json_object_is_type(root, json_type_array)) {
+            for (size_t i = 0; i < inv->count; i++) {
+                if (podman_family(inv->entries[i].kind)) {
+                    snprintf(missing[missing_count++], 65, "%s", inv->entries[i].id);
+                }
+            }
+        } else {
+            for (size_t k = 0; k < json_object_array_length(root); k++) {
+                json_object *o = json_object_array_get_idx(root, k);
+                const char *id = json_object_is_type(o, json_type_object) ? json_text(o, "id", "ID") : NULL;
+                const rvd_compartment *c = NULL;
+                for (size_t i = 0; id != NULL && strlen(id) >= 12 && i < inv->count && c == NULL; i++) {
+                    if (podman_family(inv->entries[i].kind) && strncmp(inv->entries[i].instance, id, strlen(id)) == 0) {
+                        c = &inv->entries[i];
+                    }
+                }
+                if (c == NULL || reading_count >= RVD_INVENTORY_MAX * 2) {
+                    continue;
+                }
+                metric *m = &readings[reading_count++];
+                snprintf(m->id, sizeof m->id, "%s", c->id);
+                m->has_cpu = parse_percent(json_text(o, "cpu_percent", "CPU"), &m->cpu);
+                m->has_memory = parse_used_bytes(json_text(o, "mem_usage", "MemUsage"), &m->memory);
+                const char *pids = json_text(o, "pids", "PIDs");
+                if (pids != NULL) {
+                    char copy[32];
+                    snprintf(copy, sizeof copy, "%s", pids);
+                    trim_in_place(copy);
+                    char *end;
+                    long long v = strtoll(copy, &end, 10);
+                    m->has_pids = copy[0] != '\0' && *end == '\0' && v >= 0 && v <= 2147483647LL;
+                    m->pids = v;
+                }
+            }
+        }
+        json_object_put(root);
+    }
+    /* libvirt, one query per connection */
+    const char *uris[2] = {"qemu:///session", "qemu:///system"};
+    rvd_kind kinds[2] = {RVD_KIND_LIBVIRT_QEMU_SESSION, RVD_KIND_LIBVIRT_QEMU_SYSTEM};
+    virSetErrorFunc(NULL, quiet);
+    for (int u = 0; u < 2; u++) {
+        int any = 0;
+        for (size_t i = 0; i < inv->count; i++) {
+            any |= inv->entries[i].kind == kinds[u];
+        }
+        if (!any) {
+            continue;
+        }
+        virConnectPtr conn = virConnectOpenReadOnly(uris[u]);
+        virDomainStatsRecordPtr *records = NULL;
+        int n = -1;
+        if (conn != NULL) {
+            const char *type = virConnectGetType(conn);
+            char *uri = virConnectGetURI(conn);
+            if (type != NULL && strcmp(type, "QEMU") == 0 && uri != NULL && strcmp(uri, uris[u]) == 0) {
+                n = virConnectGetAllDomainStats(conn, VIR_DOMAIN_STATS_CPU_TOTAL | VIR_DOMAIN_STATS_BALLOON, &records,
+                                                VIR_CONNECT_GET_ALL_DOMAINS_STATS_ACTIVE | VIR_CONNECT_GET_ALL_DOMAINS_STATS_NOWAIT);
+            }
+            free(uri);
+        }
+        if (n < 0) {
+            for (size_t i = 0; i < inv->count; i++) {
+                if (inv->entries[i].kind == kinds[u]) {
+                    snprintf(missing[missing_count++], 65, "%s", inv->entries[i].id);
+                }
+            }
+        }
+        for (int r = 0; r < n; r++) {
+            char uuid[VIR_UUID_STRING_BUFLEN];
+            if (virDomainGetUUIDString(records[r]->dom, uuid) != 0) {
+                continue;
+            }
+            unsigned long long cpu = 0, balloon = 0;
+            int has_cpu = virTypedParamsGetULLong(records[r]->params, records[r]->nparams, "cpu.time", &cpu) == 1;
+            int has_balloon = virTypedParamsGetULLong(records[r]->params, records[r]->nparams, "balloon.current", &balloon) == 1;
+            for (size_t i = 0; has_cpu && has_balloon && i < inv->count; i++) {
+                if (inv->entries[i].kind == kinds[u] && strcmp(inv->entries[i].instance, uuid) == 0 &&
+                    reading_count < RVD_INVENTORY_MAX * 2) {
+                    metric *m = &readings[reading_count++];
+                    snprintf(m->id, sizeof m->id, "%s", inv->entries[i].id);
+                    m->has_time = cpu <= (unsigned long long)INT64_MAX;
+                    m->time_ns = (long long)cpu;
+                    m->has_memory = balloon <= (unsigned long long)(INT64_MAX / 1024);
+                    m->memory = (long long)balloon * 1024;
+                }
+            }
+        }
+        if (records != NULL) {
+            virDomainStatsRecordListFree(records);
+        }
+        if (conn != NULL) {
+            virConnectClose(conn);
+        }
+    }
+    /* anything enrolled with no reading is listed, so a stopped workload is not shown as idle */
+    for (size_t i = 0; i < inv->count; i++) {
+        int has = 0, listed = 0;
+        for (size_t r = 0; r < reading_count; r++) {
+            has |= strcmp(readings[r].id, inv->entries[i].id) == 0;
+        }
+        for (size_t m = 0; m < missing_count; m++) {
+            listed |= strcmp(missing[m], inv->entries[i].id) == 0;
+        }
+        if (!has && !listed) {
+            snprintf(missing[missing_count++], 65, "%s", inv->entries[i].id);
+        }
+    }
+    qsort(readings, reading_count, sizeof *readings, compare_metrics);
+    qsort(missing, missing_count, 65, compare_text);
+    put(out, "{\"type\":\"" METRICS_REPLY "Metrics\",\"readings\":[");
+    for (size_t r = 0; r < reading_count; r++) {
+        metric *m = &readings[r];
+        char cpu[40];
+        java_double(m->cpu, cpu, sizeof cpu);
+        put(out, "%s{\"compartmentId\":\"%s\",\"cpuPercent\":%s,\"cpuTimeNs\":", r ? "," : "", m->id, m->has_cpu ? cpu : "null");
+        if (m->has_time) {
+            put(out, "%lld", m->time_ns);
+        } else {
+            put(out, "null");
+        }
+        put(out, ",\"memoryBytes\":");
+        if (m->has_memory) {
+            put(out, "%lld", m->memory);
+        } else {
+            put(out, "null");
+        }
+        put(out, ",\"pids\":");
+        if (m->has_pids) {
+            put(out, "%lld}", m->pids);
+        } else {
+            put(out, "null}");
+        }
+    }
+    put(out, "],\"unavailable\":[");
+    for (size_t m = 0; m < missing_count; m++) {
+        if (m > 0 && strcmp(missing[m], missing[m - 1]) == 0) {
+            continue;
+        }
+        put(out, "%s\"%s\"", m ? "," : "", missing[m]);
+    }
+    put(out, "]}");
+    length = out->used;
+done:
+    free(inv);
+    free(readings);
+    return length;
+}
+
+static int compartment_events(const arguments *a, output *out)
+{
+    if (a->argc > 2) {
+        return failed(out, "Usage: rainbow-virtd compartment-events [SECONDS]");
+    }
+    const char *refusal = editing_user();
+    if (refusal != NULL) {
+        return failed(out, "%s", refusal);
+    }
+    rvd_inventory *inv = calloc(1, sizeof *inv);
+    char reason[1100];
+    if (inv == NULL || rvd_inventory_read_present(getuid(), inv, reason, sizeof reason) != 0) {
+        free(inv);
+        return failed(out, "%s", inv ? reason : "Could not read the compartment inventory");
+    }
+    long long seconds = 600;
+    if (a->argc == 2) {
+        char *end;
+        errno = 0;
+        long long v = strtoll(a->argv[1], &end, 10);
+        if (errno == 0 && *end == '\0' && a->argv[1][0] != '\0' && v >= -2147483648LL && v <= 2147483647LL) {
+            seconds = v;
+        }
+    }
+    if (seconds < 1 || seconds > 86400) {
+        free(inv);
+        return failed(out, "Use 1 to 86400 seconds");
+    }
+    char since[32];
+    snprintf(since, sizeof since, "%llds", seconds);
+    char *argv[] = {"/usr/bin/podman", "--remote=false", "events", "--since", since, "--stream=false", "--format", "json", NULL};
+    size_t capacity = 512 * 1024, used = 0;
+    char *text = malloc(capacity + 1);
+    int code = -1;
+    int run = text ? rvd_run(argv, 30000, text, capacity, &used, &code) : RVD_RUN_FAILED;
+    if (run != RVD_RUN_OK || code != 0) {
+        free(text);
+        free(inv);
+        out->used = 0;
+        put(out, "{\"type\":\"" METRICS_REPLY "Failed\",\"reason\":");
+        put_string(out, run != RVD_RUN_OK ? run_failure(run, "/usr/bin/podman")
+                                          : "Podman could not read its events. Check the event log backend.");
+        put(out, "}");
+        return out->used;
+    }
+    text[used] = '\0';
+    put(out, "{\"type\":\"" METRICS_REPLY "Events\",\"events\":[");
+    int first = 1;
+    for (char *line = text; *line;) {
+        size_t n = strcspn(line, "\n");
+        int last = line[n] == '\0';
+        line[n] = '\0';
+        json_object *o = json_tokener_parse(line);
+        if (o != NULL && json_object_is_type(o, json_type_object)) {
+            const char *type = json_text(o, "Type", "type"), *id = json_text(o, "ID", "id");
+            const char *status = json_text(o, "Status", "status"), *time_text = json_text(o, "time", NULL);
+            const rvd_compartment *c = NULL;
+            for (size_t i = 0; id != NULL && i < inv->count && c == NULL; i++) {
+                if (podman_family(inv->entries[i].kind) && strcmp(inv->entries[i].instance, id) == 0) {
+                    c = &inv->entries[i];
+                }
+            }
+            size_t sl = status ? strlen(status) : 0;
+            if (type != NULL && strcmp(type, "container") == 0 && c != NULL && sl >= 1 && sl <= 32 &&
+                strspn(status, "abcdefghijklmnopqrstuvwxyz-") == sl) {
+                put(out, "%s{\"compartmentId\":\"%s\",\"containerId\":\"%s\",\"status\":\"%s\",\"epochSeconds\":", first ? "" : ",",
+                    c->id, c->instance, status);
+                char *end;
+                long long when = time_text ? strtoll(time_text, &end, 10) : 0;
+                if (time_text != NULL && time_text[0] != '\0' && *end == '\0') {
+                    put(out, "%lld}", when);
+                } else {
+                    put(out, "null}");
+                }
+                first = 0;
+            }
+        }
+        json_object_put(o);
+        if (last) {
+            break;
+        }
+        line += n + 1;
+    }
+    put(out, "],\"notes\":[\"Container events only. VM lifecycle changes are not recorded retroactively; poll "
+             "compartment-statuses for them.\"]}");
+    free(text);
+    free(inv);
+    return out->used;
+}
+
 /* ----- the table ----- */
 
 typedef int (*verb_handler)(const arguments *, output *);
@@ -3188,6 +3785,12 @@ static const struct {
     {"docker-compat", docker_compat},
     {"docker-context", docker_context},
     {"podman-socket", podman_socket},
+    {"snapshot-create", snapshots},
+    {"snapshot-list", snapshots},
+    {"snapshot-delete", snapshots},
+    {"snapshot-revert", snapshots},
+    {"compartment-metrics", compartment_metrics},
+    {"compartment-events", compartment_events},
 };
 
 static verb_handler find_verb(const char *command)
