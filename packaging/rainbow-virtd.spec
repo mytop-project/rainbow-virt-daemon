@@ -97,7 +97,7 @@ grep -Fx 'ExecStart=%{_libexecdir}/%{name}/rainbow-virt-daemon --listen %%t/rain
 grep -Fx 'RuntimeDirectory=rainbow-virtd mytop-container-agent' %{buildroot}%{_userunitdir}/%{name}.service
 grep -Fx 'ExecStart=%{_libexecdir}/%{name}/rainbow-virtd-identity --socket-activated --idle-exit 60' \
     %{buildroot}%{_unitdir}/rainbow-virtd-identity.service
-! %{buildroot}%{_bindir}/%{name} 2> usage.txt
+! LD_LIBRARY_PATH=%{buildroot}%{_libdir} %{buildroot}%{_bindir}/%{name} 2> usage.txt
 grep -q 'Usage: rainbow-virtd-client' usage.txt
 
 %post
