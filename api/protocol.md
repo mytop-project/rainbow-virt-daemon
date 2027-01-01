@@ -103,10 +103,31 @@ message the Kotlin client gave.
 | `check-inventory` | none | `{"type":"valid","compartments":N}` (the Kotlin client printed this as a sentence) |
 | `discover` | BACKEND | `{"backend","workloads":[{"instanceId","name","enrolledCompartmentId","manager"}],"truncated"}` |
 | `container-delete` | ID BACKEND INSTANCE | `type` ends in `ContainerDeleteReply.Deleted` (`compartmentId`, `containerId`, `notes`), `.Refused` (`reasons`) or `.Failed` (`reason`, `removed`) |
+| `image-trust` | IMAGE | `{"reference","verdict","matchedScope","detail"}` |
+| `integrated-create` | SPEC COMPARTMENT_ID | `type` ends in `IntegratedCreateReply.Created` (`compartmentId`, `containerId`, `shares`, `notes`), `.Refused` (`reasons`) or `.Failed` (`reason`) |
+| `integrated-quadlet` | SPEC [`--install`] | `QuadletReply.Rendered` (`unit`), `.Installed` (`unitPath`, `startCommand`, `adoptCommand`) or `.Refused` (`reasons`) |
+| `integrated-adopt` | NAME COMPARTMENT_ID | as `integrated-create` |
+| `distrobox-create` | SPEC COMPARTMENT_ID | as `integrated-create` |
+| `compose-projects` | none | `{"type":"projects","projects":[{"name","services":[{"service","containerIds","dependsOn"}],"startOrder","problems"}]}` or `unavailable` |
+| `compose-enroll` | PROJECT [`--dry-run`] | `{"group","enroll":[compartments],"alreadyEnrolled","problems"}` |
+| `docker-compat` | none | `{"sockets":[{"path","provider","present","detail"}],"dockerCliPresent","composePresent","preferredSocket","steps"}` |
+| `docker-context` | `install` [NAME] | `ContextInstallReply.Installed` / `.AlreadyInstalled` (`path`, `name`, `useCommand`) or `.Refused` (`reason`) |
+| `podman-socket` | `status` or `enable` | `{"enabled","active"}` (each true, false or null) |
+| `snapshot-create`, `snapshot-list`, `snapshot-delete` | COMPARTMENT_ID [NAME] | `SnapshotReply.Created`, `.Listed`, `.Done`, `.Refused` or `.Failed`; containers only until J4d |
+| `compartment-metrics` | none | `MetricsReply.Metrics` (`readings`, `unavailable`) |
+| `compartment-events` | [SECONDS] | `MetricsReply.Events` (`events`, `notes`) or `.Failed` |
+
+A SPEC argument is the path of a regular file of at most 64 KiB owned by the user in
+`$XDG_RUNTIME_DIR/rainbow-virtd/specs/`. Reply `type` values that name Kotlin classes are copied as the Kotlin client
+printed them. With no `WAYLAND_DISPLAY` in its environment, the daemon shares the runtime folder's one `wayland-N` socket
+for `display`, and refuses display sharing when there are several.
+
+`rainbow-virtd-client [--socket PATH] VERB [ARGUMENT]...` sends these verbs (and any other request) in framed mode and
+prints the reply, with the Kotlin client's exit codes. J4e installs it as `rainbow-virtd`.
 
 The inventory edits write the file the way the Kotlin client did: under `.<file>.lock` (a POSIX record lock), through
 an owner-only temporary file and an atomic rename, at most 8 KiB, with the same directory checks. The daemon's own copy
-changes on `reload-inventory`, as before. The rest of the verbs follow in the order given on #1037.
+changes on `reload-inventory`, as before.
 
 ## Operations in replacement step 1 (read only)
 

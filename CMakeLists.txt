@@ -27,6 +27,9 @@ target_link_libraries(rvd PUBLIC PkgConfig::LIBVIRT PkgConfig::CRYPTO PkgConfig:
 
 add_executable(rainbow-virt-daemon src/main.c)
 target_link_libraries(rainbow-virt-daemon rvd)
+# The command-line verbs for people (J4e installs it as rainbow-virtd).
+add_executable(rainbow-virtd-client src/client.c)
+target_link_libraries(rainbow-virtd-client rvd)
 
 foreach(name version request policy server events libvirt audit jobs inventory observe)
     add_executable(test_${name} tests/test_${name}.c)

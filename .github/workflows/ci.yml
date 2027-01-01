@@ -60,7 +60,7 @@ jobs:
       - name: Build the native daemon
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target rainbow-virt-daemon
+          cmake --build build --target rainbow-virt-daemon rainbow-virtd-client
       - name: Compare with the Kotlin recording
         shell: bash
         run: |
@@ -73,7 +73,9 @@ jobs:
           mkdir -m 700 -p "$XDG_RUNTIME_DIR/rainbow-virtd" "$RUNNER_TEMP/inventory" out
           conformance/setup-fixture.sh out/vars.json "$RUNNER_TEMP/inventory/compartments.json" 2>/dev/null
           python3="$(readlink -f "$(command -v python3)")"
+          client="$(readlink -f build/rainbow-virtd-client)"
           printf 'shell %s /user.slice/user-%s.slice/user@%s.service/rvdconformance.slice/\n' "$python3" "$uid" "$uid" > trust.conf
+          printf 'shell %s /user.slice/user-%s.slice/user@%s.service/rvdconformance.slice/\n' "$client" "$uid" "$uid" >> trust.conf
           sudo install -D -o root -g root -m 0644 trust.conf /etc/rainbow-virt-daemon/trust.conf
           sock="$XDG_RUNTIME_DIR/rainbow-virtd/agent.sock"
           # A daemon running as the user cannot read the program of a caller that is not dumpable: the kernel allows
@@ -93,6 +95,12 @@ jobs:
           # The command-line verbs as daemon operations, on the same workloads and inventory file (tracker #1037, J4c).
           systemd-run --user --scope --quiet --slice=rvdconformance.slice --unit=rvd-client-verbs -- \
             "$python3" -I tests/client_verbs.py "$sock" out/vars.json "$RUNNER_TEMP/inventory/compartments.json" || status=$?
+          # The command-line client, as a person would run it.
+          out_cli=$(systemd-run --user --scope --quiet --slice=rvdconformance.slice --unit=rvd-client-cli -- "$client" check-inventory) || status=$?
+          echo "client: $out_cli"
+          case "$out_cli" in *'"type":"valid"'*) ;; *) status=1 ;; esac
+          if systemd-run --user --scope --quiet --slice=rvdconformance.slice --unit=rvd-client-cli2 -- "$client" unenroll nobody ROOTLESS_PODMAN x 2> out/cli-err.txt; then status=1; fi
+          grep -q '^rainbow-virtd: Use a full Podman container ID' out/cli-err.txt || { cat out/cli-err.txt; status=1; }
           if [ "$status" != 0 ]; then echo "Daemon log (providers' own messages):"; tail -60 out/daemon.log; fi
           grep -c 'class=shell' out/daemon.log || {
             echo "The checker was never trusted. Trust list, the checker's scope and the daemon's capability:"
