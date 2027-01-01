@@ -4202,7 +4202,7 @@ static int vm_define(const arguments *a, output *out)
 }
 
 /* The provider-neutral environment object (tracker #1037, J5). */
-static int environments_verb(arguments *a, output *out)
+static int environments_verb(const arguments *a, output *out)
 {
     if (a->argc != 1) {
         return failed(out, "Usage: rainbow-virtd environments");
@@ -4212,7 +4212,7 @@ static int environments_verb(arguments *a, output *out)
     return length;
 }
 
-static int environment_verb(arguments *a, output *out)
+static int environment_verb(const arguments *a, output *out)
 {
     if (a->argc != 2) {
         return failed(out, "Usage: rainbow-virtd environment ID");
@@ -4222,7 +4222,7 @@ static int environment_verb(arguments *a, output *out)
     return length;
 }
 
-static int environment_set_verb(arguments *a, output *out)
+static int environment_set_verb(const arguments *a, output *out)
 {
     if (a->argc != 4) {
         return failed(out, "Usage: rainbow-virtd environment-set ID FIELD VALUE");
