@@ -20,7 +20,7 @@ pkg_check_modules(LIBXML REQUIRED IMPORTED_TARGET "libxml-2.0 >= 2.9")
 add_library(rvd STATIC src/version.c src/request.c src/reply.c src/caller.c src/policy.c src/server.c src/events.c
             src/libvirt.c src/audit.c src/jobs.c src/compat.c src/inventory.c src/providers.c
             src/observe.c src/hostinfo.c src/libvirtcaps.c
-            src/providersreport.c src/resources.c src/workers.c src/resourceplans.c src/clientverbs.c src/vmpreview.c
+            src/providersreport.c src/resources.c src/workers.c src/resourceplans.c src/clientverbs.c src/vmpreview.c src/vmdefine.c
             src/lifecycle.c)
 target_include_directories(rvd PUBLIC include)
 target_link_libraries(rvd PUBLIC PkgConfig::LIBVIRT PkgConfig::CRYPTO PkgConfig::JSONC PkgConfig::LIBXML Threads::Threads)
@@ -31,7 +31,7 @@ target_link_libraries(rainbow-virt-daemon rvd)
 add_executable(rainbow-virtd-client src/client.c)
 target_link_libraries(rainbow-virtd-client rvd)
 
-foreach(name version request policy server events libvirt audit jobs inventory observe)
+foreach(name version request policy server events libvirt audit jobs inventory observe vmdefine)
     add_executable(test_${name} tests/test_${name}.c)
     target_link_libraries(test_${name} rvd)
     add_test(NAME ${name} COMMAND test_${name})

@@ -293,6 +293,45 @@ expect("compartment-events lists the box's events", r.get("type") == METRICS + "
        and any(e["compartmentId"] == "conf-box" for e in r.get("events", [])), r)
 expect("compartment-events checks the window", failed_with(ask("compartment-events", "0"), "Use 1 to 86400 seconds"), None)
 
+# vm-define: a small emulated VM on the session, its disk created, then the refusals
+import tempfile  # noqa: E402
+DISKS = tempfile.mkdtemp(prefix="rvd-define-", dir=os.path.expanduser("~"))
+DISK = os.path.join(DISKS, "a.qcow2")
+small = {"name": "rvd-define-vm", "cpus": 1, "memoryMiB": 256, "acceleration": "TCG", "firmware": "BIOS",
+         "display": "NONE", "disks": [{"path": DISK, "createSizeGiB": 1}]}
+r = ask("vm-define", stage("vm.json", small))
+uuid = subprocess.run(["virsh", "-c", "qemu:///session", "domuuid", "rvd-define-vm"], capture_output=True, text=True).stdout.strip()
+expect("vm-define creates the disk and defines the domain", r.get("type") == "defined" and r.get("uuid") == uuid
+       and r.get("createdDisks") == [DISK] and r.get("notes") == [] and os.path.isfile(DISK), r)
+state = subprocess.run(["virsh", "-c", "qemu:///session", "domstate", "rvd-define-vm"], capture_output=True, text=True).stdout.strip()
+expect("the defined VM is stopped", state == "shut off", state)
+r = ask("vm-define", stage("vm.json", small))
+expect("an existing image is never overwritten", r.get("type") == "refused"
+       and DISK + ": already exists; refusing to overwrite it" in r.get("reasons", []), r)
+other = dict(small, disks=[{"path": os.path.join(DISKS, "b.qcow2"), "createSizeGiB": 1}])
+r = ask("vm-define", stage("vm2.json", other))
+expect("a used name fails and its new disk is removed", r.get("type") == "failed"
+       and r.get("reason", "").startswith("libvirt could not define the domain on qemu:///session.")
+       and not os.path.exists(os.path.join(DISKS, "b.qcow2")), r)
+missing = dict(small, name="rvd-define-missing", disks=[{"path": os.path.join(DISKS, "none.qcow2")}])
+r = ask("vm-define", stage("vm3.json", missing))
+expect("a missing image is refused", r == {"type": "refused", "reasons": [os.path.join(DISKS, "none.qcow2") + ": no such image"]}, r)
+r = ask("vm-define", stage("vm4.json", dict(small, colour="blue")))
+expect("an unknown field is refused", failed_with(r, "The spec has an unknown field: colour"), r)
+r = ask("vm-define", stage("vm5.json", dict(small, name="rvd-define-ro", home="READ_ONLY",
+                                             disks=[{"path": os.path.join(DISKS, "c.qcow2"), "createSizeGiB": 1}])))
+if r.get("type") == "defined":
+    xml = subprocess.run(["virsh", "-c", "qemu:///session", "dumpxml", "rvd-define-ro"], capture_output=True, text=True).stdout
+    expect("the home folder is shared read-only", "<target dir='home'/>" in xml and "<readonly/>" in xml
+           and r["notes"][0].startswith('Your home folder is attached to the VM as the virtiofs share "home" (read-only).'), r)
+    subprocess.run(["virsh", "-c", "qemu:///session", "undefine", "rvd-define-ro"], capture_output=True)
+else:
+    expect("home sharing is refused only for a missing virtiofsd", r.get("type") == "refused"
+           and any(x.startswith("VIRTIOFS: ") for x in r.get("reasons", [])), r)
+expect("vm-define checks its arguments", failed_with(ask("vm-define"), "Usage: rainbow-virtd vm-define SPEC.json"), None)
+subprocess.run(["virsh", "-c", "qemu:///session", "undefine", "rvd-define-vm"], capture_output=True)
+subprocess.run(["rm", "-rf", DISKS])
+
 if failures:
     print("%d failed: %s" % (len(failures), ", ".join(failures)))
     sys.exit(1)

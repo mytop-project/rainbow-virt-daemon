@@ -5,6 +5,7 @@
 #include "rvd_inventory.h"
 #include "rvd_observe.h"
 #include "rvd_providers.h"
+#include "rvd_vmdefine.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -3765,6 +3766,35 @@ static int compartment_events(const arguments *a, output *out)
 
 typedef int (*verb_handler)(const arguments *, output *);
 
+
+/* vm-define SPEC.json: creates the disks and defines a stopped VM on the spec's connection (rvd_vmdefine.h). */
+static int vm_define(const arguments *a, output *out)
+{
+    if (a->argc != 2) {
+        return failed(out, "Usage: rainbow-virtd vm-define SPEC.json");
+    }
+    char reason[1400];
+    char *text = read_spec(a->argv[1], reason, sizeof reason);
+    if (text == NULL) {
+        return failed(out, "%s", reason);
+    }
+    char *reply = NULL;
+    int length = rvd_vm_define(text, &reply);
+    free(text);
+    if (length < 0) {
+        return failed(out, "Could not define the VM");
+    }
+    if ((size_t)length + 1 > out->capacity) {
+        /* asked once: the worker gave it the whole reply limit (workers.c) */
+        free(reply);
+        return failed(out, "The VM was defined, but its reply exceeded the reply limit. Refresh the VM list.");
+    }
+    out->used = 0;
+    put(out, "%s", reply);
+    free(reply);
+    return out->used;
+}
+
 static const struct {
     const char *name;
     verb_handler handler;
@@ -3777,6 +3807,7 @@ static const struct {
     {"container-delete", container_delete},
     {"image-trust", image_trust_verb},
     {"integrated-create", integrated_create},
+    {"vm-define", vm_define},
     {"integrated-quadlet", integrated_quadlet},
     {"integrated-adopt", integrated_adopt},
     {"distrobox-create", distrobox_create},

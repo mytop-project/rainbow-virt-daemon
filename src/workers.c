@@ -26,9 +26,11 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 static void run(rvd_work *work)
 {
     rvd_request request = {work->protocol, work->command};
-    /* A display capture is asked once, into a buffer of the whole limit: growing the buffer would capture again. */
+    /* A display capture, and a VM definition, are asked once, into a buffer of the whole limit: growing the buffer would
+     * capture again, or create the disks again. */
     int capture = strncmp(work->command, "compartment-display ", 20) == 0 ||
-                  (strncmp(work->command, "@proto=", 7) == 0 && strstr(work->command, " compartment-display ") != NULL);
+                  (strncmp(work->command, "@proto=", 7) == 0 && strstr(work->command, " compartment-display ") != NULL) ||
+                  strncmp(work->command, "vm-define ", 10) == 0;
     size_t first = capture ? work->reply_limit : 64 * 1024;
     for (size_t capacity = first; capacity <= work->reply_limit; capacity *= 2) {
         char *reply = malloc(capacity);
