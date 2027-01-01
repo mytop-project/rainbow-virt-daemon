@@ -13,7 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define MAX_INVENTORY_BYTES 8192
+#define MAX_INVENTORY_BYTES (1024 * 1024)
 #define INVALID "The inventory is invalid. Check its entries and try again."
 
 static const char *const KINDS[] = {"ROOTLESS_PODMAN", "LIBVIRT_QEMU_SESSION", "LIBVIRT_QEMU_SYSTEM",
@@ -157,13 +157,268 @@ static int only_keys(json_object *object, const char *const *keys, size_t count)
 }
 
 /* One entry. Returns 0, 1 for a shape error (Kotlin's SerializationException) or 2 for a rule error with `reason`. */
+static const char *const LABELS[] = {"red", "orange", "yellow", "green", "grey", "blue", "purple", "black"};
+static const char *const ENV_KINDS[] = {"standalone", "enrolled"};
+static const char *const LATER_KINDS[] = {"standard", "template", "disposable", "service"};
+
+static int valid_tag(const char *text)
+{
+    size_t n = strlen(text);
+    if (n == 0 || n > 32 || !((text[0] >= 'a' && text[0] <= 'z') || (text[0] >= '0' && text[0] <= '9'))) {
+        return 0;
+    }
+    return strspn(text, "abcdefghijklmnopqrstuvwxyz0123456789-") == n;
+}
+
+/* Free text: any UTF-8 (json-c has checked it) without control characters other than line breaks and tabs. */
+static int valid_text(const char *text, size_t max_bytes)
+{
+    if (strlen(text) > max_bytes) {
+        return 0;
+    }
+    const unsigned char *p = (const unsigned char *)text;
+    while (*p != '\0') {
+        unsigned long cp;
+        p += next_code_point(p, &cp);
+        if ((cp <= 0x1F && cp != '\n' && cp != '\t') || (cp >= 0x7F && cp <= 0x9F)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int set_kind(rvd_environment_fields *f, const char *value, char *reason, size_t size)
+{
+    if (pick(value, LATER_KINDS, 4) >= 0) {
+        say(reason, size, "Templates, standard, disposable and service environments are not available yet");
+        return -1;
+    }
+    if (pick(value, ENV_KINDS, 2) < 0) {
+        say(reason, size, "Use standalone or enrolled as the environment kind");
+        return -1;
+    }
+    snprintf(f->kind, sizeof f->kind, "%s", value);
+    return 0;
+}
+
+static int set_label(rvd_environment_fields *f, const char *value, char *reason, size_t size)
+{
+    if (value[0] != '\0' && pick(value, LABELS, 8) < 0) {
+        say(reason, size, "Use red, orange, yellow, green, grey, blue, purple or black as the label");
+        return -1;
+    }
+    snprintf(f->label, sizeof f->label, "%s", value);
+    return 0;
+}
+
+static int add_tag(rvd_environment_fields *f, const char *value, char *reason, size_t size)
+{
+    if (!valid_tag(value)) {
+        say(reason, size, "Use tags of up to 32 lowercase letters, digits and hyphens");
+        return -1;
+    }
+    for (size_t i = 0; i < f->tag_count; i++) {
+        if (strcmp(f->tags[i], value) == 0) {
+            return 0;
+        }
+    }
+    if (f->tag_count == RVD_ENV_TAGS) {
+        say(reason, size, "An environment can have at most %d tags", RVD_ENV_TAGS);
+        return -1;
+    }
+    strcpy(f->tags[f->tag_count++], value);
+    return 0;
+}
+
+static int set_notes(rvd_environment_fields *f, const char *value, char *reason, size_t size)
+{
+    if (!valid_text(value, RVD_ENV_NOTES_BYTES)) {
+        say(reason, size, "Keep notes to 4 KiB of text");
+        return -1;
+    }
+    strcpy(f->notes, value);
+    return 0;
+}
+
+static int set_description(rvd_environment_fields *f, const char *value, char *reason, size_t size)
+{
+    if (!valid_text(value, RVD_ENV_DESCRIPTION_BYTES) || strchr(value, '\n') != NULL) {
+        say(reason, size, "Keep the description to one line of up to 512 bytes");
+        return -1;
+    }
+    strcpy(f->description, value);
+    return 0;
+}
+
+static int parse_environment(json_object *object, rvd_environment_fields *f, char *reason, size_t size)
+{
+    static const char *const KEYS[] = {"label", "kind", "tags", "notes", "description", "autostart", "backup"};
+    if (!json_object_is_type(object, json_type_object) || !only_keys(object, KEYS, 7)) {
+        return 1;
+    }
+    memset(f, 0, sizeof *f);
+    f->present = 1;
+    strcpy(f->kind, "standalone");
+    json_object *v;
+    if (json_object_object_get_ex(object, "label", &v) && !json_object_is_type(v, json_type_null)) {
+        if (!json_object_is_type(v, json_type_string) || set_label(f, json_object_get_string(v), reason, size) != 0) {
+            return json_object_is_type(v, json_type_string) ? 2 : 1;
+        }
+    }
+    if (json_object_object_get_ex(object, "kind", &v)) {
+        if (!json_object_is_type(v, json_type_string) || set_kind(f, json_object_get_string(v), reason, size) != 0) {
+            return json_object_is_type(v, json_type_string) ? 2 : 1;
+        }
+    }
+    if (json_object_object_get_ex(object, "tags", &v)) {
+        if (!json_object_is_type(v, json_type_array)) {
+            return 1;
+        }
+        for (size_t i = 0; i < json_object_array_length(v); i++) {
+            json_object *t = json_object_array_get_idx(v, i);
+            if (!json_object_is_type(t, json_type_string)) {
+                return 1;
+            }
+            if (add_tag(f, json_object_get_string(t), reason, size) != 0) {
+                return 2;
+            }
+        }
+    }
+    if (json_object_object_get_ex(object, "notes", &v)) {
+        if (!json_object_is_type(v, json_type_string) || set_notes(f, json_object_get_string(v), reason, size) != 0) {
+            return json_object_is_type(v, json_type_string) ? 2 : 1;
+        }
+    }
+    if (json_object_object_get_ex(object, "description", &v)) {
+        if (!json_object_is_type(v, json_type_string) || set_description(f, json_object_get_string(v), reason, size) != 0) {
+            return json_object_is_type(v, json_type_string) ? 2 : 1;
+        }
+    }
+    if (json_object_object_get_ex(object, "autostart", &v)) {
+        if (!json_object_is_type(v, json_type_boolean)) {
+            return 1;
+        }
+        f->autostart = json_object_get_boolean(v);
+    }
+    if (json_object_object_get_ex(object, "backup", &v)) {
+        if (!json_object_is_type(v, json_type_boolean)) {
+            return 1;
+        }
+        f->backup = json_object_get_boolean(v);
+    }
+    return 0;
+}
+
+int rvd_environment_set_field(rvd_environment_fields *f, const char *field, const char *value, char *reason, size_t size)
+{
+    rvd_environment_fields next = *f;
+    if (!next.present) {
+        memset(&next, 0, sizeof next);
+        strcpy(next.kind, "standalone");
+    }
+    next.present = 1;
+    int bad;
+    if (strcmp(field, "label") == 0) {
+        bad = set_label(&next, value, reason, size);
+    } else if (strcmp(field, "kind") == 0) {
+        bad = set_kind(&next, value, reason, size);
+    } else if (strcmp(field, "notes") == 0) {
+        bad = set_notes(&next, value, reason, size);
+    } else if (strcmp(field, "description") == 0) {
+        bad = set_description(&next, value, reason, size);
+    } else if (strcmp(field, "tags") == 0) {
+        /* The whole list, separated by commas; an empty value clears it. */
+        next.tag_count = 0;
+        bad = 0;
+        char copy[RVD_ENV_TAGS * 34 + 64];
+        if (strlen(value) >= sizeof copy) {
+            say(reason, size, "An environment can have at most %d tags", RVD_ENV_TAGS);
+            return -1;
+        }
+        strcpy(copy, value);
+        char *save = NULL;
+        for (char *t = strtok_r(copy, ",", &save); t != NULL && bad == 0; t = strtok_r(NULL, ",", &save)) {
+            bad = add_tag(&next, t, reason, size);
+        }
+    } else if (strcmp(field, "autostart") == 0 || strcmp(field, "backup") == 0) {
+        int on = strcmp(value, "true") == 0, off = strcmp(value, "false") == 0;
+        bad = on || off ? 0 : -1;
+        if (bad) {
+            say(reason, size, "Use true or false for %s", field);
+        } else if (field[0] == 'a') {
+            next.autostart = on;
+        } else {
+            next.backup = on;
+        }
+    } else {
+        say(reason, size, "Use label, kind, tags, notes, description, autostart or backup as the field");
+        return -1;
+    }
+    if (bad) {
+        return -1;
+    }
+    *f = next;
+    return 0;
+}
+
+static int json_text(char *buf, size_t capacity, size_t *used, const char *text)
+{
+    json_object *s = json_object_new_string(text);
+    const char *encoded = json_object_to_json_string_ext(s, JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_NOSLASHESCAPE);
+    int n = snprintf(buf + *used, capacity - *used, "%s", encoded);
+    json_object_put(s);
+    if (n < 0 || (size_t)n >= capacity - *used) {
+        return -1;
+    }
+    *used += (size_t)n;
+    return 0;
+}
+
+int rvd_environment_fields_json(const rvd_environment_fields *f, char *buf, size_t capacity)
+{
+    size_t used = 0;
+#define PUT(...)                                                                                                        \
+    do {                                                                                                                \
+        int n_ = snprintf(buf + used, capacity - used, __VA_ARGS__);                                                    \
+        if (n_ < 0 || (size_t)n_ >= capacity - used) {                                                                  \
+            return -1;                                                                                                  \
+        }                                                                                                               \
+        used += (size_t)n_;                                                                                             \
+    } while (0)
+    if (capacity == 0) {
+        return -1;
+    }
+    PUT("{\"label\":");
+    if (f->present && f->label[0] != '\0') {
+        PUT("\"%s\"", f->label);
+    } else {
+        PUT("null");
+    }
+    PUT(",\"kind\":\"%s\",\"tags\":[", f->present ? f->kind : "standalone");
+    for (size_t i = 0; f->present && i < f->tag_count; i++) {
+        PUT("%s\"%s\"", i ? "," : "", f->tags[i]);
+    }
+    PUT("],\"notes\":");
+    if (json_text(buf, capacity, &used, f->present ? f->notes : "") != 0) {
+        return -1;
+    }
+    PUT(",\"description\":");
+    if (json_text(buf, capacity, &used, f->present ? f->description : "") != 0) {
+        return -1;
+    }
+    PUT(",\"autostart\":%s,\"backup\":%s}", f->present && f->autostart ? "true" : "false",
+        f->present && f->backup ? "true" : "false");
+#undef PUT
+    return (int)used;
+}
+
 static int parse_entry(json_object *item, rvd_compartment *out, char *reason, size_t size)
 {
-    static const char *const ENTRY_KEYS[] = {"id", "name", "runtime", "requiredGuarantees", "group"};
+    static const char *const ENTRY_KEYS[] = {"id", "name", "runtime", "requiredGuarantees", "group", "environment"};
     static const char *const RUNTIME_KEYS[] = {"backend", "instanceId"};
     json_object *id, *name, *runtime, *backend, *instance, *guarantees = NULL, *group = NULL;
     memset(out, 0, sizeof *out);
-    if (!json_object_is_type(item, json_type_object) || !only_keys(item, ENTRY_KEYS, 5) ||
+    if (!json_object_is_type(item, json_type_object) || !only_keys(item, ENTRY_KEYS, 6) ||
         !json_object_object_get_ex(item, "id", &id) || !json_object_is_type(id, json_type_string) ||
         !json_object_object_get_ex(item, "name", &name) || !json_object_is_type(name, json_type_string) ||
         !json_object_object_get_ex(item, "runtime", &runtime) || !json_object_is_type(runtime, json_type_object) ||
@@ -223,6 +478,15 @@ static int parse_entry(json_object *item, rvd_compartment *out, char *reason, si
     if (strlen(name_text) >= sizeof out->name || !valid_name(name_text)) {
         say(reason, size, "Provide a compartment name of up to 128 printable characters");
         return 2;
+    }
+    json_object *environment = NULL;
+    if (json_object_object_get_ex(item, "environment", &environment)) {
+        rvd_environment_fields fields;
+        int bad = parse_environment(environment, &fields, reason, size);
+        if (bad != 0) {
+            return bad;
+        }
+        out->environment = fields;
     }
     strcpy(out->id, json_object_get_string(id));
     strcpy(out->name, name_text);
@@ -440,7 +704,7 @@ static int read_file(const char *configured, unsigned uid, int optional, char *t
     }
     close(fd);
     if (used > MAX_INVENTORY_BYTES) {
-        say(reason, size, "Compartment configuration exceeds 8 KiB");
+        say(reason, size, "Compartment configuration exceeds 1 MiB");
         return -1;
     }
     *length = used;
@@ -471,17 +735,21 @@ int rvd_inventory_read(unsigned uid, int require_file, rvd_inventory *out, char 
             return -1;
         }
     }
-    char text[MAX_INVENTORY_BYTES + 2];
-    size_t length = 0;
-    int got = read_file(path, uid, explicit ? 0 : !require_file, text, &length, reason, size);
-    if (got < 0) {
+    char *text = malloc(MAX_INVENTORY_BYTES + 2);
+    if (text == NULL) {
+        say(reason, size, "Could not read the compartment inventory");
         return -1;
     }
-    if (got == 1) {
-        return 0; /* no inventory yet: no workloads */
+    size_t length = 0;
+    int got = read_file(path, uid, explicit ? 0 : !require_file, text, &length, reason, size);
+    if (got < 0 || got == 1) {
+        free(text);
+        return got < 0 ? -1 : 0; /* 1: no inventory yet, no workloads */
     }
     text[length] = '\0';
-    if (rvd_inventory_parse(text, length, out, reason, size) != 0) {
+    int parsed = rvd_inventory_parse(text, length, out, reason, size);
+    free(text);
+    if (parsed != 0) {
         return -1;
     }
     if (uid == 0 && out->count > 0) {
@@ -593,6 +861,15 @@ static void put_inventory_json(output *out, const rvd_inventory *inventory)
             put(out, ",\"group\":");
             put_string(out, c->group);
         }
+        if (c->environment.present) {
+            char fields[RVD_ENV_NOTES_BYTES * 6 + RVD_ENV_DESCRIPTION_BYTES * 6 + 1024];
+            int n = rvd_environment_fields_json(&c->environment, fields, sizeof fields);
+            if (n < 0) {
+                out->used = -1;
+                return;
+            }
+            put(out, ",\"environment\":%s", fields);
+        }
         put(out, "}");
     }
     put(out, "]\n");
@@ -689,7 +966,7 @@ int rvd_inventory_update(unsigned uid, int create_default_directory, rvd_invento
     output out = {encoded, MAX_INVENTORY_BYTES * 4, 0};
     put_inventory_json(&out, current);
     if (out.used < 0 || out.used > MAX_INVENTORY_BYTES) {
-        say(reason, size, "Compartment configuration exceeds 8 KiB");
+        say(reason, size, "Compartment configuration exceeds 1 MiB");
         goto done;
     }
     int fd = mkstemps(temp, 4);
@@ -764,14 +1041,21 @@ int rvd_inventory_read_present(unsigned uid, rvd_inventory *out, char *reason, s
     if (inventory_path(path, sizeof path, &explicit, reason, size) != 0) {
         return -1;
     }
-    char text[MAX_INVENTORY_BYTES + 2];
+    char *text = malloc(MAX_INVENTORY_BYTES + 2);
+    if (text == NULL) {
+        say(reason, size, "Could not read the compartment inventory");
+        return -1;
+    }
     size_t length = 0;
     int got = read_file(path, uid, 1, text, &length, reason, size);
     if (got != 0) {
+        free(text);
         return got < 0 ? -1 : 0;
     }
     text[length] = '\0';
-    return rvd_inventory_parse(text, length, out, reason, size);
+    int parsed = rvd_inventory_parse(text, length, out, reason, size);
+    free(text);
+    return parsed;
 }
 
 /* ----- the daemon's copy, and its replies ----- */

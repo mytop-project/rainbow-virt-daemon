@@ -66,6 +66,54 @@ int main(void)
             "{\"id\":\"b\",\"name\":\"B\",\"runtime\":{\"backend\":\"INTEGRATED_CONTAINER\",\"instanceId\":\"" BOX "\"}}]",
             "A Podman container can be enrolled as one compartment kind only");
 
+    /* The person's environment fields (J5). */
+#define ENV_ENTRY(fields) "[{\"id\":\"vm\",\"name\":\"VM\",\"runtime\":{\"backend\":\"LIBVIRT_QEMU_SESSION\",\"instanceId\":\"" VM "\"},\"environment\":" fields "}]"
+    parses(ENV_ENTRY("{}"), 1);
+    parses(ENV_ENTRY("{\"label\":\"blue\",\"kind\":\"enrolled\",\"tags\":[\"work\",\"web-2\"],\"notes\":\"Line one\\nline two\","
+                     "\"description\":\"Build box\",\"autostart\":true,\"backup\":false}"),
+           1);
+    refused(ENV_ENTRY("{\"label\":\"pink\"}"), "Use red, orange, yellow, green, grey, blue, purple or black as the label");
+    refused(ENV_ENTRY("{\"kind\":\"template\"}"), "Templates, standard, disposable and service environments are not available yet");
+    refused(ENV_ENTRY("{\"tags\":[\"Work\"]}"), "Use tags of up to 32 lowercase letters, digits and hyphens");
+    refused(ENV_ENTRY("{\"colour\":\"blue\"}"), invalid);
+    refused(ENV_ENTRY("{\"autostart\":\"yes\"}"), invalid);
+    {
+        rvd_environment_fields fields;
+        memset(&fields, 0, sizeof fields);
+        char reason[256] = "", json[16384];
+        if (rvd_environment_fields_json(&fields, json, sizeof json) < 0 ||
+            strcmp(json, "{\"label\":null,\"kind\":\"standalone\",\"tags\":[],\"notes\":\"\",\"description\":\"\",\"autostart\":false,\"backup\":false}") != 0) {
+            fprintf(stderr, "defaults: %s\n", json);
+            failures++;
+        }
+        if (rvd_environment_set_field(&fields, "label", "green", reason, sizeof reason) != 0 ||
+            rvd_environment_set_field(&fields, "tags", "work,home,work", reason, sizeof reason) != 0 ||
+            rvd_environment_set_field(&fields, "notes", "Keys are in \"vault\"\n", reason, sizeof reason) != 0 ||
+            rvd_environment_set_field(&fields, "autostart", "true", reason, sizeof reason) != 0) {
+            fprintf(stderr, "set_field refused: %s\n", reason);
+            failures++;
+        }
+        rvd_environment_fields_json(&fields, json, sizeof json);
+        if (strcmp(json, "{\"label\":\"green\",\"kind\":\"standalone\",\"tags\":[\"work\",\"home\"],\"notes\":\"Keys are in \\\"vault\\\"\\n\","
+                         "\"description\":\"\",\"autostart\":true,\"backup\":false}") != 0) {
+            fprintf(stderr, "after set_field: %s\n", json);
+            failures++;
+        }
+        if (rvd_environment_set_field(&fields, "label", "teal", reason, sizeof reason) == 0 || strcmp(fields.label, "green") != 0 ||
+            rvd_environment_set_field(&fields, "owner", "me", reason, sizeof reason) == 0 ||
+            rvd_environment_set_field(&fields, "description", "two\nlines", reason, sizeof reason) == 0) {
+            fprintf(stderr, "bad fields were accepted\n");
+            failures++;
+        }
+        char big[RVD_ENV_NOTES_BYTES + 2];
+        memset(big, 'x', sizeof big - 1);
+        big[sizeof big - 1] = '\0';
+        if (rvd_environment_set_field(&fields, "notes", big, reason, sizeof reason) == 0 || strcmp(reason, "Keep notes to 4 KiB of text") != 0) {
+            fprintf(stderr, "oversized notes: %s\n", reason);
+            failures++;
+        }
+    }
+
     /* Rendering: protocol 1 sees neither integrated containers nor groups. */
     static rvd_inventory inventory;
     char reason[256];
