@@ -204,8 +204,14 @@ int main(int argc, char **argv)
     int first = 1;
     char socket_path[4200] = "";
     if (argc > 2 && strcmp(argv[1], "--socket") == 0) {
-        snprintf(socket_path, sizeof socket_path, "%s", argv[2]);
         first = 3;
+    }
+    if (first >= argc) {
+        fprintf(stderr, "Usage: rainbow-virtd-client [--socket PATH] VERB [ARGUMENT]...\n");
+        return 1;
+    }
+    if (first == 3) {
+        snprintf(socket_path, sizeof socket_path, "%s", argv[2]);
     } else {
         const char *runtime = getenv("XDG_RUNTIME_DIR");
         if (runtime == NULL || runtime[0] != '/') {
@@ -213,10 +219,6 @@ int main(int argc, char **argv)
             return 1;
         }
         snprintf(socket_path, sizeof socket_path, "%.4000s/rainbow-virtd/agent.sock", runtime);
-    }
-    if (first >= argc) {
-        fprintf(stderr, "Usage: rainbow-virtd-client [--socket PATH] VERB [ARGUMENT]...\n");
-        return 1;
     }
     /* The viewer's lease check (view-compartment.py): silent, exit 0 for the current execution, 2 when it is gone. */
     int execution_check = strcmp(argv[first], "compartment-execution-current") == 0;
