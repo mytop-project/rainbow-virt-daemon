@@ -328,6 +328,30 @@ if r.get("type") == "defined":
 else:
     expect("home sharing is refused only for a missing virtiofsd", r.get("type") == "refused"
            and any(x.startswith("VIRTIOFS: ") for x in r.get("reasons", [])), r)
+# vm-delete: an enrolled, stopped VM goes from libvirt and the list; only disks in the Settings folder are deleted
+BOUNDARY = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "lavender-containers", "disks")
+os.makedirs(BOUNDARY, exist_ok=True)
+INNER = os.path.join(BOUNDARY, "rvd-delete.qcow2")
+OUTER = os.path.join(DISKS, "rvd-outside.qcow2")
+subprocess.run(["qemu-img", "create", "-f", "qcow2", OUTER, "1G"], capture_output=True)
+doomed = dict(small, name="rvd-delete-vm", disks=[{"path": INNER, "createSizeGiB": 1}, {"path": OUTER}])
+r = ask("vm-define", stage("vm6.json", doomed))
+doomed_uuid = r.get("uuid", "")
+expect("the VM to delete is defined", r.get("type") == "defined" and r.get("createdDisks") == [INNER], r)
+r = ask("enroll", "conf-doomed", "Doomed", "LIBVIRT_QEMU_SESSION", doomed_uuid)
+expect("and enrolled", "conf-doomed" in entries(), r)
+VMDEL = "dev.droidtop.shared.containers.agent.VmDeleteReply."
+expect("vm-delete wants the full ID", ask("vm-delete", "conf-doomed", doomed_uuid.upper())
+       == {"type": VMDEL + "Refused", "reasons": ["Use the VM's full ID."]}, None)
+expect("vm-delete refuses a container", failed_with(ask("vm-delete", "conf-box", BOX), "No enrolled VM with ID conf-box"), None)
+expect("vm-delete checks its arguments", failed_with(ask("vm-delete", "conf-doomed", doomed_uuid, "--force"),
+                                                     "Usage: rainbow-virtd vm-delete ID UUID [--delete-disks]"), None)
+r = ask("vm-delete", "conf-doomed", doomed_uuid, "--delete-disks")
+gone = subprocess.run(["virsh", "-c", "qemu:///session", "domuuid", "rvd-delete-vm"], capture_output=True).returncode != 0
+expect("vm-delete removes the domain, the entry and only the disk in the Settings folder",
+       r == {"type": VMDEL + "Deleted", "compartmentId": "conf-doomed", "uuid": doomed_uuid, "deletedDisks": [INNER],
+             "keptDisks": [OUTER]} and gone and "conf-doomed" not in entries()
+       and not os.path.exists(INNER) and os.path.exists(OUTER), r)
 expect("vm-define checks its arguments", failed_with(ask("vm-define"), "Usage: rainbow-virtd vm-define SPEC.json"), None)
 subprocess.run(["virsh", "-c", "qemu:///session", "undefine", "rvd-define-vm"], capture_output=True)
 subprocess.run(["rm", "-rf", DISKS])

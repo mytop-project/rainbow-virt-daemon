@@ -17,6 +17,8 @@
 #include <sys/stat.h>
 #include <libvirt/libvirt.h>
 #include <libvirt/virterror.h>
+#include <libxml/parser.h>
+#include <libxml/tree.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -3767,6 +3769,262 @@ static int compartment_events(const arguments *a, output *out)
 typedef int (*verb_handler)(const arguments *, output *);
 
 
+
+/* ----- vm-delete ID UUID [--delete-disks] (VmDeletion.kt) ----- */
+
+#define VM_DELETE "dev.droidtop.shared.containers.agent.VmDeleteReply."
+
+static void put_paths(output *out, char **paths, size_t count)
+{
+    put(out, "[");
+    for (size_t i = 0; i < count; i++) {
+        put(out, i ? "," : "");
+        put_string(out, paths[i]);
+    }
+    put(out, "]");
+}
+
+static int vm_delete_refused(output *out, const char *reason)
+{
+    out->used = 0;
+    put(out, "{\"type\":\"" VM_DELETE "Refused\",\"reasons\":[");
+    put_string(out, reason);
+    put(out, "]}");
+    return out->used;
+}
+
+static int vm_delete_failed(output *out, const char *reason, int removed)
+{
+    out->used = 0;
+    put(out, "{\"type\":\"" VM_DELETE "Failed\",\"reason\":");
+    put_string(out, reason);
+    put(out, ",\"removed\":%s}", removed ? "true" : "false");
+    return out->used;
+}
+
+/* The file-backed disk images of a domain definition (device disk, type file, with a source file). */
+static size_t domain_disk_files(const char *xml, char **paths, size_t max)
+{
+    size_t count = 0;
+    xmlDocPtr doc = xmlReadMemory(xml, (int)strlen(xml), "domain.xml", NULL, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+    xmlNodePtr root = doc ? xmlDocGetRootElement(doc) : NULL;
+    for (xmlNodePtr devices = root ? root->children : NULL; devices != NULL; devices = devices->next) {
+        if (devices->type != XML_ELEMENT_NODE || xmlStrcmp(devices->name, BAD_CAST "devices") != 0) {
+            continue;
+        }
+        for (xmlNodePtr disk = devices->children; disk != NULL; disk = disk->next) {
+            if (disk->type != XML_ELEMENT_NODE || xmlStrcmp(disk->name, BAD_CAST "disk") != 0) {
+                continue;
+            }
+            xmlChar *device = xmlGetProp(disk, BAD_CAST "device"), *type = xmlGetProp(disk, BAD_CAST "type");
+            int file_disk = device && type && xmlStrcmp(device, BAD_CAST "disk") == 0 && xmlStrcmp(type, BAD_CAST "file") == 0;
+            xmlFree(device);
+            xmlFree(type);
+            for (xmlNodePtr source = disk->children; file_disk && source != NULL; source = source->next) {
+                if (source->type == XML_ELEMENT_NODE && xmlStrcmp(source->name, BAD_CAST "source") == 0) {
+                    xmlChar *file = xmlGetProp(source, BAD_CAST "file");
+                    if (file != NULL && file[0] != '\0' && count < max) {
+                        paths[count++] = strdup((const char *)file);
+                    }
+                    xmlFree(file);
+                    break; /* ElementTree's find: the first source */
+                }
+            }
+        }
+    }
+    xmlFreeDoc(doc);
+    return count;
+}
+
+/* Python's os.path.realpath for an existing or missing path: the longest existing prefix resolved, the rest as written. */
+static void resolved(const char *path, char *out, size_t size)
+{
+    char work[PATH_MAX], real[PATH_MAX];
+    size_t cut = strlen(path);
+    if (cut >= sizeof work) {
+        snprintf(out, size, "%s", path);
+        return;
+    }
+    memcpy(work, path, cut + 1);
+    for (;;) {
+        work[cut] = '\0';
+        if (cut > 0 && realpath(work, real) != NULL) {
+            snprintf(out, size, "%s%s", strcmp(real, "/") == 0 && path[cut] == '/' ? "" : real, path + cut);
+            return;
+        }
+        char *slash = cut > 0 ? memrchr(work, '/', cut) : NULL;
+        if (slash == NULL || slash == work) {
+            snprintf(out, size, "%s", path);
+            return;
+        }
+        cut = (size_t)(slash - work);
+    }
+}
+
+static int vm_delete(const arguments *a, output *out)
+{
+    if (!(a->argc == 3 || (a->argc == 4 && strcmp(a->argv[3], "--delete-disks") == 0))) {
+        return failed(out, "Usage: rainbow-virtd vm-delete ID UUID [--delete-disks]");
+    }
+    const char *refusal = editing_user();
+    if (refusal != NULL) {
+        return failed(out, "%s", refusal);
+    }
+    const char *id = a->argv[1], *uuid = a->argv[2];
+    int delete_disks = a->argc == 4;
+    if (!rvd_inventory_valid_id(id)) {
+        return failed(out, "Use a lowercase compartment ID of up to 64 characters");
+    }
+    rvd_inventory *inventory = calloc(1, sizeof *inventory);
+    char reason[1100];
+    if (inventory == NULL || rvd_inventory_read_present(getuid(), inventory, reason, sizeof reason) != 0) {
+        free(inventory);
+        return failed(out, "%s", inventory ? reason : "Could not read the compartment inventory");
+    }
+    /* the enrolled kind says which libvirt connection the VM is on; a UUID alone never picks one */
+    rvd_kind kind = RVD_KIND_ROOTLESS_PODMAN;
+    int found = 0;
+    for (size_t i = 0; i < inventory->count && !found; i++) {
+        if (strcmp(inventory->entries[i].id, id) == 0) {
+            kind = inventory->entries[i].kind;
+            found = 1;
+        }
+    }
+    free(inventory);
+    if (!found || (kind != RVD_KIND_LIBVIRT_QEMU_SESSION && kind != RVD_KIND_LIBVIRT_QEMU_SYSTEM)) {
+        return failed(out, "No enrolled VM with ID %s", id);
+    }
+    const char *data = getenv("XDG_DATA_HOME");
+    char boundary[PATH_MAX], boundary_real[PATH_MAX];
+    if (data != NULL && data[0] == '/') {
+        snprintf(boundary, sizeof boundary, "%.3000s/lavender-containers/disks", data);
+    } else {
+        struct passwd pw, *who = NULL;
+        char buffer[16384];
+        const char *home = getpwuid_r(getuid(), &pw, buffer, sizeof buffer, &who) == 0 && who ? pw.pw_dir : "";
+        snprintf(boundary, sizeof boundary, "%.3000s/.local/share/lavender-containers/disks", home);
+    }
+    if (!valid_uuid_text(uuid)) {
+        return vm_delete_refused(out, "Use the VM's full ID.");
+    }
+    resolved(boundary, boundary_real, sizeof boundary_real);
+    const char *uri = kind == RVD_KIND_LIBVIRT_QEMU_SYSTEM ? "qemu:///system" : "qemu:///session";
+    virSetErrorFunc(NULL, quiet);
+    virConnectPtr conn = virConnectOpen(uri);
+    virDomainPtr dom = conn ? virDomainLookupByUUIDString(conn, uuid) : NULL;
+    char *paths[64];
+    size_t path_count = 0;
+    char *deleted[64], *kept[64];
+    size_t deleted_count = 0, kept_count = 0;
+    int length = -1, provider_error = 1;
+    char found_uuid[VIR_UUID_STRING_BUFLEN];
+    if (dom != NULL) {
+        provider_error = 0;
+        int active = virDomainIsActive(dom);
+        if (virDomainGetUUIDString(dom, found_uuid) != 0 || strcmp(found_uuid, uuid) != 0) {
+            length = vm_delete_failed(out, "libvirt could not delete the VM.", 0);
+        } else if (active == 1) {
+            length = vm_delete_refused(out, "Stop the VM first. It is running.");
+        } else if (active < 0) {
+            provider_error = 1;
+        } else {
+            char *xml = virDomainGetXMLDesc(dom, VIR_DOMAIN_XML_INACTIVE);
+            if (xml == NULL) {
+                provider_error = 1;
+            } else {
+                path_count = domain_disk_files(xml, paths, 64);
+                free(xml);
+                unsigned flags = VIR_DOMAIN_UNDEFINE_NVRAM | VIR_DOMAIN_UNDEFINE_MANAGED_SAVE |
+                                 VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA | VIR_DOMAIN_UNDEFINE_CHECKPOINTS_METADATA;
+                if (virDomainUndefineFlags(dom, flags) != 0) {
+                    provider_error = 1;
+                } else {
+                    for (size_t i = 0; i < path_count; i++) {
+                        char parent[PATH_MAX], parent_real[PATH_MAX];
+                        snprintf(parent, sizeof parent, "%s", paths[i]);
+                        char *slash = strrchr(parent, '/');
+                        if (slash == NULL) {
+                            snprintf(parent, sizeof parent, ".");
+                        } else if (slash == parent) {
+                            parent[1] = '\0';
+                        } else {
+                            *slash = '\0';
+                        }
+                        resolved(parent, parent_real, sizeof parent_real);
+                        size_t n = strlen(boundary_real);
+                        struct stat link, target;
+                        int inside = (strcmp(parent_real, boundary_real) == 0 ||
+                                      (strncmp(parent_real, boundary_real, n) == 0 && parent_real[n] == '/')) &&
+                                     stat(paths[i], &target) == 0 && S_ISREG(target.st_mode) &&
+                                     lstat(paths[i], &link) == 0 && !S_ISLNK(link.st_mode);
+                        if (delete_disks && inside && unlink(paths[i]) == 0) {
+                            deleted[deleted_count++] = paths[i];
+                        } else {
+                            kept[kept_count++] = paths[i];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (provider_error) {
+        const char *message = virGetLastErrorMessage();
+        char said[210];
+        size_t n = 0;
+        for (const unsigned char *c = (const unsigned char *)(message ? message : ""); *c && n < 200; c++) {
+            if (*c == '\n') {
+                said[n++] = ' ';
+            } else if (*c >= 0x20 && *c != 0x7f) {
+                said[n++] = (char)*c;
+            }
+        }
+        said[n] = '\0';
+        while (n > 0 && (said[n - 1] == ' ' || said[n - 1] == '.')) {
+            said[--n] = '\0';
+        }
+        char *start = said;
+        while (*start == ' ') {
+            start++;
+        }
+        if (start[0] == '\0' || strcmp(start, "no error") == 0) {
+            length = vm_delete_failed(out, "libvirt could not delete the VM.", 0);
+        } else {
+            char why[300];
+            snprintf(why, sizeof why, "Libvirt could not delete the VM: %s.", start);
+            length = vm_delete_failed(out, why, 0);
+        }
+    } else if (length < 0) {
+        const char *unlisted = unenroll_entry(id, kind, uuid, reason, sizeof reason);
+        if (unlisted != NULL) {
+            char why[1200];
+            snprintf(why, sizeof why, "The VM is deleted but is still in the list: %s", unlisted);
+            length = vm_delete_failed(out, why, 1);
+        } else {
+            out->used = 0;
+            put(out, "{\"type\":\"" VM_DELETE "Deleted\",\"compartmentId\":");
+            put_string(out, id);
+            put(out, ",\"uuid\":");
+            put_string(out, uuid);
+            put(out, ",\"deletedDisks\":");
+            put_paths(out, deleted, deleted_count);
+            put(out, ",\"keptDisks\":");
+            put_paths(out, kept, kept_count);
+            put(out, "}");
+            length = out->used;
+        }
+    }
+    for (size_t i = 0; i < path_count; i++) {
+        free(paths[i]);
+    }
+    if (dom != NULL) {
+        virDomainFree(dom);
+    }
+    if (conn != NULL) {
+        virConnectClose(conn);
+    }
+    return length;
+}
+
 /* vm-define SPEC.json: creates the disks and defines a stopped VM on the spec's connection (rvd_vmdefine.h). */
 static int vm_define(const arguments *a, output *out)
 {
@@ -3808,6 +4066,7 @@ static const struct {
     {"image-trust", image_trust_verb},
     {"integrated-create", integrated_create},
     {"vm-define", vm_define},
+    {"vm-delete", vm_delete},
     {"integrated-quadlet", integrated_quadlet},
     {"integrated-adopt", integrated_adopt},
     {"distrobox-create", distrobox_create},
