@@ -305,6 +305,24 @@ expect("vm-define creates the disk and defines the domain", r.get("type") == "de
        and r.get("createdDisks") == [DISK] and r.get("notes") == [] and os.path.isfile(DISK), r)
 state = subprocess.run(["virsh", "-c", "qemu:///session", "domstate", "rvd-define-vm"], capture_output=True, text=True).stdout.strip()
 expect("the defined VM is stopped", state == "shut off", state)
+# VM snapshots: internal snapshots of the defined (qcow2) VM, enrolled for the purpose
+ask("enroll", "conf-defined", "Defined", "LIBVIRT_QEMU_SESSION", uuid)
+r = ask("snapshot-create", "conf-defined", "first")
+expect("snapshot-create takes a libvirt snapshot", r.get("type") == SNAP + "Created"
+       and r["snapshot"] == {"name": "first", "createdEpochSeconds": None, "detail": "libvirt snapshot of " + uuid}, r)
+r = ask("snapshot-list", "conf-defined")
+expect("snapshot-list shows it with its time", r.get("type") == SNAP + "Listed" and [x["name"] for x in r["snapshots"]] == ["first"]
+       and isinstance(r["snapshots"][0]["createdEpochSeconds"], int), r)
+expect("a VM revert needs --confirm", ask("snapshot-revert", "conf-defined", "first")
+       == {"type": SNAP + "Refused", "reason": "Reverting discards the guest's present state. Repeat with --confirm."}, None)
+expect("snapshot-revert reverts", ask("snapshot-revert", "conf-defined", "first", "--confirm")
+       == {"type": SNAP + "Done", "message": "Reverted to snapshot first"}, None)
+expect("a used VM snapshot name fails", ask("snapshot-create", "conf-defined", "first").get("type") == SNAP + "Failed", None)
+expect("snapshot-delete deletes it", ask("snapshot-delete", "conf-defined", "first")
+       == {"type": SNAP + "Done", "message": "Deleted snapshot first"}, None)
+expect("deleting a missing VM snapshot fails", ask("snapshot-delete", "conf-defined", "first")
+       == {"type": SNAP + "Failed", "reason": "libvirt could not delete the snapshot. Check that it exists."}, None)
+ask("unenroll", "conf-defined", "LIBVIRT_QEMU_SESSION", uuid)
 r = ask("vm-define", stage("vm.json", small))
 expect("an existing image is never overwritten", r.get("type") == "refused"
        and DISK + ": already exists; refusing to overwrite it" in r.get("reasons", []), r)
@@ -353,7 +371,7 @@ expect("vm-delete removes the domain, the entry and only the disk in the Setting
              "keptDisks": [OUTER]} and gone and "conf-doomed" not in entries()
        and not os.path.exists(INNER) and os.path.exists(OUTER), r)
 expect("vm-define checks its arguments", failed_with(ask("vm-define"), "Usage: rainbow-virtd vm-define SPEC.json"), None)
-subprocess.run(["virsh", "-c", "qemu:///session", "undefine", "rvd-define-vm"], capture_output=True)
+subprocess.run(["virsh", "-c", "qemu:///session", "undefine", "--snapshots-metadata", "rvd-define-vm"], capture_output=True)
 subprocess.run(["rm", "-rf", DISKS])
 
 if failures:

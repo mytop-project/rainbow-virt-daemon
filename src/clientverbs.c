@@ -3202,6 +3202,148 @@ static int snapshot_simple(output *out, const char *type, const char *key, const
     return out->used;
 }
 
+/* Libvirt internal snapshots of an enrolled VM (LibvirtSnapshots). */
+static virDomainPtr snapshot_domain(virConnectPtr conn, const char *uri, const char *uuid)
+{
+    const char *type = conn ? virConnectGetType(conn) : NULL;
+    char *actual = conn ? virConnectGetURI(conn) : NULL;
+    int ok = type != NULL && strcmp(type, "QEMU") == 0 && actual != NULL && strcmp(actual, uri) == 0;
+    free(actual);
+    virDomainPtr dom = ok ? virDomainLookupByUUIDString(conn, uuid) : NULL;
+    char found[VIR_UUID_STRING_BUFLEN];
+    if (dom != NULL && (virDomainGetUUIDString(dom, found) != 0 || strcmp(found, uuid) != 0)) {
+        virDomainFree(dom);
+        dom = NULL;
+    }
+    return dom;
+}
+
+typedef struct {
+    char name[64];
+    long long created;
+    int has_created;
+} vm_snapshot_entry;
+
+static int by_snapshot_name(const void *a, const void *b)
+{
+    return strcmp(((const vm_snapshot_entry *)a)->name, ((const vm_snapshot_entry *)b)->name);
+}
+
+static int vm_snapshot(output *out, const char *verb, const rvd_compartment *c, const char *label, int confirmed)
+{
+    int create = strcmp(verb, "create") == 0, list = strcmp(verb, "list") == 0, remove = strcmp(verb, "delete") == 0;
+    if (!create && !list && !remove && !confirmed) {
+        return snapshot_simple(out, "Refused", "reason", "Reverting discards the guest's present state. Repeat with --confirm.");
+    }
+    if (!list && !snapshot_label(label)) {
+        return snapshot_simple(out, "Refused", "reason", "Use a snapshot name of lowercase letters, digits, dots, dashes or underscores");
+    }
+    const char *uri = c->kind == RVD_KIND_LIBVIRT_QEMU_SYSTEM ? "qemu:///system" : "qemu:///session";
+    virSetErrorFunc(NULL, quiet);
+    virConnectPtr conn = virConnectOpen(uri);
+    virDomainPtr dom = snapshot_domain(conn, uri, c->instance);
+    int length;
+    if (create) {
+        char description[1400] = "", xml[2000];
+        char text[300];
+        snprintf(text, sizeof text, "Mytop snapshot of %s", c->id);
+        size_t n = 0;
+        for (const char *p = text; *p && n < 200; p++, n++) {
+            const char *escaped = *p == '&' ? "&amp;" : *p == '<' ? "&lt;" : *p == '>' ? "&gt;" : NULL;
+            size_t used = strlen(description);
+            if (escaped) {
+                snprintf(description + used, sizeof description - used, "%s", escaped);
+            } else {
+                snprintf(description + used, sizeof description - used, "%c", *p);
+            }
+        }
+        snprintf(xml, sizeof xml, "<domainsnapshot><name>%s</name><description>%s</description></domainsnapshot>", label, description);
+        virDomainSnapshotPtr snapshot = dom ? virDomainSnapshotCreateXML(dom, xml, 0) : NULL;
+        const char *name = snapshot ? virDomainSnapshotGetName(snapshot) : NULL;
+        if (name != NULL && strcmp(name, label) == 0) {
+            out->used = 0;
+            put(out, "{\"type\":\"" SNAPSHOT_REPLY "Created\",\"snapshot\":{\"name\":");
+            put_string(out, label);
+            put(out, ",\"createdEpochSeconds\":null,\"detail\":\"libvirt snapshot of %s\"},\"notes\":[\"Internal snapshot: it "
+                     "needs qcow2 disks, and a running guest's memory is included. Reverting discards the guest's present "
+                     "state.\"]}",
+                c->instance);
+            length = out->used;
+        } else {
+            length = snapshot_simple(out, "Failed", "reason",
+                                     "libvirt could not create the snapshot. Its disks must be qcow2 and the name unused.");
+        }
+        if (snapshot != NULL) {
+            virDomainSnapshotFree(snapshot);
+        }
+    } else if (list) {
+        virDomainSnapshotPtr *snapshots = NULL;
+        int count = dom ? virDomainListAllSnapshots(dom, &snapshots, 0) : -1;
+        if (count < 0) {
+            length = snapshot_simple(out, "Failed", "reason", "libvirt could not list snapshots");
+        } else {
+            vm_snapshot_entry *entries = calloc((size_t)count + 1, sizeof *entries);
+            size_t kept = 0;
+            for (int i = 0; i < count; i++) {
+                const char *name = virDomainSnapshotGetName(snapshots[i]);
+                char *desc = virDomainSnapshotGetXMLDesc(snapshots[i], 0);
+                const char *at = desc ? strstr(desc, "<creationTime>") : NULL;
+                if (entries != NULL && name != NULL && snapshot_label(name)) {
+                    vm_snapshot_entry *e = &entries[kept++];
+                    snprintf(e->name, sizeof e->name, "%s", name);
+                    if (at != NULL) {
+                        char *end = NULL;
+                        errno = 0;
+                        e->created = strtoll(at + 14, &end, 10);
+                        e->has_created = errno == 0 && end != at + 14 && strncmp(end, "</creationTime>", 15) == 0;
+                    }
+                }
+                free(desc);
+                virDomainSnapshotFree(snapshots[i]);
+            }
+            free(snapshots);
+            if (entries != NULL) {
+                qsort(entries, kept, sizeof *entries, by_snapshot_name);
+            }
+            out->used = 0;
+            put(out, "{\"type\":\"" SNAPSHOT_REPLY "Listed\",\"snapshots\":[");
+            for (size_t i = 0; i < kept; i++) {
+                put(out, "%s{\"name\":\"%s\",\"createdEpochSeconds\":", i ? "," : "", entries[i].name);
+                if (entries[i].has_created) {
+                    put(out, "%lld", entries[i].created);
+                } else {
+                    put(out, "null");
+                }
+                put(out, ",\"detail\":\"libvirt snapshot of %s\"}", c->instance);
+            }
+            put(out, "]}");
+            length = out->used;
+            free(entries);
+        }
+    } else {
+        virDomainSnapshotPtr snapshot = dom ? virDomainSnapshotLookupByName(dom, label, 0) : NULL;
+        int ok = snapshot != NULL && (remove ? virDomainSnapshotDelete(snapshot, 0) : virDomainRevertToSnapshot(snapshot, 0)) == 0;
+        char message[200];
+        if (ok) {
+            snprintf(message, sizeof message, "%s snapshot %s", remove ? "Deleted" : "Reverted to", label);
+            length = snapshot_simple(out, "Done", "message", message);
+        } else {
+            snprintf(message, sizeof message, "libvirt could not %s the snapshot. Check that it exists.", remove ? "delete" : "revert");
+            length = snapshot_simple(out, "Failed", "reason", message);
+        }
+        if (snapshot != NULL) {
+            virDomainSnapshotFree(snapshot);
+        }
+    }
+    if (dom != NULL) {
+        virDomainFree(dom);
+    }
+    if (conn != NULL) {
+        virConnectClose(conn);
+    }
+    return length;
+}
+
 typedef struct {
     char name[64];
     long long created;
@@ -3307,7 +3449,7 @@ static int snapshots(const arguments *a, output *out)
     }
     const char *label = needs_name ? a->argv[2] : "";
     if (!podman_family(c.kind)) {
-        return failed(out, "VM snapshots are not available in the native daemon yet (tracker #1037, J4d)");
+        return vm_snapshot(out, verb, &c, label, revert && confirm);
     }
     if (revert) {
         return failed(out, "Podman snapshots are images: create a new container from the snapshot instead of reverting");
