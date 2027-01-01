@@ -1093,7 +1093,12 @@ static void evaluate_trust(const char *reference, const char *policy, image_trus
     size_t count = policy_scopes(reference, scopes, 64);
     for (size_t i = 0; docker != NULL && i < count && t->scope[0] == '\0'; i++) {
         if (json_object_object_get_ex(docker, scopes[i], NULL)) {
-            snprintf(t->scope, sizeof t->scope, "%s", scopes[i]);
+            size_t n = strnlen(scopes[i], sizeof scopes[i] - 1);
+            if (n >= sizeof t->scope) {
+                n = sizeof t->scope - 1;
+            }
+            memcpy(t->scope, scopes[i], n);
+            t->scope[n] = '\0';
         }
     }
     if (t->scope[0] != '\0') {

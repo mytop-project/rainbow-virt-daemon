@@ -4,7 +4,13 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 enable_testing()
-add_compile_options(-Wall -Wextra -Wpedantic -Werror)
+# Warnings fail the build in CI. Distribution builds add their own hardening flags, whose warnings change with each
+# compiler, so the package turns RVD_WERROR off and keeps the warnings in its build log.
+option(RVD_WERROR "Treat compiler warnings as errors" ON)
+add_compile_options(-Wall -Wextra -Wpedantic)
+if(RVD_WERROR)
+  add_compile_options(-Werror)
+endif()
 
 # libvirt's C API, any release from 8.0 on (compatible range, not a pinned version).
 find_package(PkgConfig REQUIRED)

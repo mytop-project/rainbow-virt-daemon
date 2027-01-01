@@ -57,7 +57,7 @@ VM viewer.
 %autosetup
 
 %build
-%cmake -DCMAKE_BUILD_TYPE=Release
+%cmake -DCMAKE_BUILD_TYPE=Release -DRVD_WERROR=OFF
 %cmake_build --target rainbow-virt-daemon rainbow-virtd-client rainbow-virtd-identity
 
 %install
