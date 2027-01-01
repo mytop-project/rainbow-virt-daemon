@@ -127,6 +127,20 @@ jobs:
           }
           exit $status
 
+  # The private VM viewer (moved here from mytop-containers with the daemon): routing and the native SPICE bindings.
+  viewer:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Test private viewer routing and native SPICE bindings
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-gi gir1.2-spiceclientgtk-3.0 gir1.2-gtk-vnc-2.0 xvfb xauth
+          /usr/bin/python3 viewer/test-view-compartment.py
+          xvfb-run -a /usr/bin/python3 viewer/test-spice-introspection.py
+
   # The package (tracker #1037, J4e): built from this commit on Fedora 45 and installed on a clean one.
   rpm:
     runs-on: ubuntu-24.04
