@@ -263,8 +263,17 @@ int rvd_operation_known(const char *command)
     return rvd_compat_answers(command);
 }
 
+/* The class of the caller whose request this thread is answering, for replies that depend on it. */
+static _Thread_local rvd_class answering = RVD_CLASS_UNKNOWN;
+
+rvd_class rvd_reply_caller(void)
+{
+    return answering;
+}
+
 int rvd_reply(const rvd_request *request, rvd_class klass, char *buf, size_t capacity)
 {
+    answering = klass;
     output out = {buf, capacity, 0};
     const char *rest = "";
     int index = find_operation(request->command, &rest);

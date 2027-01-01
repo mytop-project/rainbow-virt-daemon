@@ -99,6 +99,18 @@ expect("environment-set refuses a colour that is not a label",
 expect("environment-set refuses a template before templates exist",
        failed_with(ask("environment-set", "conf-box", "kind", "template"), "not available yet"), None)
 expect("environment refuses an unknown ID", failed_with(ask("environment", "conf-nothing"), "No enrolled environment with ID conf-nothing"), None)
+r = ask("capabilities", "conf-vm")
+acts, sets = r.get("actions", {}), r.get("settings", {})
+expect("capabilities answers for the trusted window", r.get("type") == "capabilities" and r.get("caller") == "trusted", r)
+expect("a stopped VM can start, not stop",
+       r.get("state") == "stopped" and acts.get("start", {}).get("status") == "available"
+       and acts.get("stop") == {"status": "unavailable", "reason": "It is not running."}
+       and acts.get("forceStop", {}).get("status") == "unavailable", r)
+expect("later actions and settings say which job brings them",
+       "J7" in acts.get("reboot", {}).get("reason", "") and "J6" in sets.get("vcpus", {}).get("reason", "")
+       and sets.get("label", {}).get("status") == "available", r)
+r = ask("capabilities", "conf-box")
+expect("a container has no separate forced power off", r.get("actions", {}).get("forceStop", {}).get("status") == "not-applicable", r)
 ask("environment-set", "conf-box", "label", "")
 ask("environment-set", "conf-box", "tags", "")
 expect("set-requirements refuses another runtime",

@@ -3,6 +3,7 @@
 #include "rvd_environments.h"
 #include "rvd_inventory.h"
 #include "rvd_observe.h"
+#include "rvd_reply.h"
 
 #include <json-c/json.h>
 #include <stdarg.h>
@@ -365,4 +366,124 @@ int rvd_environment_set_reply(const char *id, const char *field, const char *val
     json_object_object_add(o, "environment",
                            rvd_environment_fields_json(&r.result, fields, sizeof fields) > 0 ? json_tokener_parse(fields) : NULL);
     return emit(o, buf, capacity);
+}
+
+/* ----- capabilities (J5 step c): what this caller can do with this environment now, and why not ----- */
+
+#define WINDOW_ONLY "Changes to environments are made in the Environment Manager window."
+
+static void answer(json_object *group, const char *name, const char *status, const char *reason)
+{
+    json_object *o = json_object_new_object();
+    json_object_object_add(o, "status", json_object_new_string(status));
+    json_object_object_add(o, "reason", reason ? json_object_new_string(reason) : NULL);
+    json_object_object_add(group, name, o);
+}
+
+static void action(json_object *group, const char *name, int trusted, int ok, const char *why_not)
+{
+    if (!trusted) {
+        answer(group, name, "unavailable", WINDOW_ONLY);
+    } else {
+        answer(group, name, ok ? "available" : "unavailable", ok ? NULL : why_not);
+    }
+}
+
+int rvd_environment_capabilities_reply(const char *id, char *buf, size_t capacity)
+{
+    if (!rvd_inventory_valid_id(id)) {
+        return failure(buf, capacity, "Use a lowercase environment ID of up to 64 characters");
+    }
+    char reason[1200];
+    rvd_inventory *inventory = read_inventory(reason, sizeof reason);
+    if (inventory == NULL) {
+        return failure(buf, capacity, "%s", reason);
+    }
+    const rvd_compartment *c = NULL;
+    for (size_t i = 0; i < inventory->count && c == NULL; i++) {
+        if (strcmp(inventory->entries[i].id, id) == 0) {
+            c = &inventory->entries[i];
+        }
+    }
+    if (c == NULL) {
+        free(inventory);
+        return failure(buf, capacity, "No enrolled environment with ID %s", id);
+    }
+    int trusted = rvd_reply_caller() == RVD_CLASS_SHELL;
+    int vm = c->kind == RVD_KIND_LIBVIRT_QEMU_SESSION || c->kind == RVD_KIND_LIBVIRT_QEMU_SYSTEM;
+    rvd_observation obs;
+    memset(&obs, 0, sizeof obs);
+    if (c->kind == RVD_KIND_ROOTLESS_PODMAN) {
+        rvd_observe_podman(c->instance, &obs);
+    } else if (c->kind == RVD_KIND_INTEGRATED_CONTAINER) {
+        rvd_observe_integrated(c->instance, &obs);
+    } else {
+        rvd_observe_vm(c->kind == RVD_KIND_LIBVIRT_QEMU_SYSTEM ? "qemu:///system" : "qemu:///session", c->instance, "", &obs);
+    }
+    int observed = obs.reply == RVD_OBS_COMPLETED && obs.observed;
+    const char *state = observed ? rvd_environment_state(obs.state) : "unknown";
+    int running = strcmp(state, "running") == 0, paused = strcmp(state, "paused") == 0;
+    int suspended = strcmp(state, "suspended") == 0, stopping = strcmp(state, "stopping") == 0;
+    int stopped = strcmp(state, "stopped") == 0 || strcmp(state, "crashed") == 0;
+    const char *unknown = "The provider did not report this environment's state.";
+
+    json_object *root = json_object_new_object();
+    json_object_object_add(root, "type", json_object_new_string("capabilities"));
+    json_object_object_add(root, "id", json_object_new_string(c->id));
+    json_object_object_add(root, "caller", json_object_new_string(trusted ? "trusted" : "read-only"));
+    json_object_object_add(root, "state", json_object_new_string(state));
+
+    json_object *actions = json_object_new_object();
+    action(actions, "start", trusted, stopped, !observed ? unknown : "It is not stopped.");
+    action(actions, "stop", trusted, running || suspended, !observed ? unknown : "It is not running.");
+    action(actions, "pause", trusted, running, !observed ? unknown : "It is not running.");
+    action(actions, "resume", trusted, paused || suspended, !observed ? unknown : "It is not paused.");
+    if (vm) {
+        action(actions, "forceStop", trusted, running || paused || suspended || stopping, !observed ? unknown : "It is not running.");
+        action(actions, "delete", trusted, stopped, !observed ? unknown : "Stop the VM first. It is running.");
+    } else {
+        answer(actions, "forceStop", "not-applicable", "A container stops at once; there is no separate forced power off.");
+        action(actions, "delete", trusted, stopped, !observed ? unknown : "Stop the container first. It is running.");
+    }
+    action(actions, "unenrol", trusted, 1, NULL);
+    action(actions, "snapshot", trusted, observed, unknown);
+    static const char *const LATER_ACTIONS[][2] = {
+        {"reboot", "Reboot is not available yet (tracker #1037, J7)."},
+        {"forceReset", "Force reset is not available yet (tracker #1037, J7)."},
+        {"saveToDisk", "Save to disk is not available yet (tracker #1037, J7)."},
+        {"clone", "Clone is not available yet (tracker #1037, J7)."},
+        {"rename", "Rename is not available yet (tracker #1037, J7)."},
+    };
+    for (size_t i = 0; i < sizeof LATER_ACTIONS / sizeof LATER_ACTIONS[0]; i++) {
+        answer(actions, LATER_ACTIONS[i][0], "unavailable", LATER_ACTIONS[i][1]);
+    }
+    json_object_object_add(root, "actions", actions);
+
+    json_object *settings = json_object_new_object();
+    static const char *const PERSON[] = {"label", "tags", "notes", "description", "kind", "backup"};
+    for (size_t i = 0; i < sizeof PERSON / sizeof PERSON[0]; i++) {
+        action(settings, PERSON[i], trusted, 1, NULL);
+    }
+    if (!trusted) {
+        answer(settings, "autostart", "unavailable", WINDOW_ONLY);
+    } else {
+        answer(settings, "autostart", "available", NULL);
+    }
+    static const char *const LATER_SETTINGS[][2] = {
+        {"vcpus", "Changing processors is not available yet (tracker #1037, J6)."},
+        {"memory", "Changing memory is not available yet (tracker #1037, J6)."},
+        {"devices", "Changing devices is not available yet (tracker #1037, J6 and J11)."},
+        {"network", "Network sources are not available yet (tracker #1037, J9)."},
+        {"template", "Templates are not available yet (tracker #1037, J20)."},
+    };
+    for (size_t i = 0; i < sizeof LATER_SETTINGS / sizeof LATER_SETTINGS[0]; i++) {
+        answer(settings, LATER_SETTINGS[i][0], "unavailable", LATER_SETTINGS[i][1]);
+    }
+    json_object_object_add(root, "settings", settings);
+    json_object *notes = json_object_new_object();
+    json_object_object_add(notes, "autostart", json_object_new_string("Stored now; starting with the session arrives with J7."));
+    json_object_object_add(root, "notes", notes);
+    free(inventory);
+    int length = emit(root, buf, capacity);
+    return length >= 0 ? length : failure(buf, capacity, "The capabilities exceeded the reply limit.");
 }

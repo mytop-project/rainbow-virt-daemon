@@ -14,6 +14,9 @@
  * does not fit. An operation this runtime does not implement yet gets the protocol's error object. */
 int rvd_reply(const rvd_request *request, rvd_class klass, char *buf, size_t capacity);
 
+/* The class of the caller whose request the current thread is answering (set by rvd_reply). */
+rvd_class rvd_reply_caller(void);
+
 /* 1 when `command` is one of this runtime's own operations, answered on the event loop. Anything else is a Kotlin
  * request, answered by a worker thread because it may ask a provider. */
 int rvd_reply_native(const char *command);

@@ -4222,6 +4222,16 @@ static int environment_verb(const arguments *a, output *out)
     return length;
 }
 
+static int capabilities_verb(const arguments *a, output *out)
+{
+    if (a->argc != 2) {
+        return failed(out, "Usage: rainbow-virtd capabilities ID");
+    }
+    int length = rvd_environment_capabilities_reply(a->argv[1], out->buf, out->capacity);
+    out->used = length;
+    return length;
+}
+
 static int environment_set_verb(const arguments *a, output *out)
 {
     if (a->argc != 4) {
@@ -4241,6 +4251,7 @@ static const struct {
     {"environments", environments_verb},
     {"environment", environment_verb},
     {"environment-set", environment_set_verb},
+    {"capabilities", capabilities_verb},
     {"set-requirements", set_requirements},
     {"check-inventory", check_inventory},
     {"discover", discover},
