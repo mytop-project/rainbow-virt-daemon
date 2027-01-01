@@ -45,7 +45,8 @@ no control characters, at most 262144 bytes. Each reply is a frame with the same
   removes its path; `--idle-exit SECONDS` exits after that long with no connection. `--listen PATH` creates the socket
   itself (mode 0600).
 - The trust list is read once at start from `--trust FILE` (default `/usr/share/rainbow-virt-daemon/trust.conf`). One rule
-  per line: `shell EXECUTABLE CGROUP_PREFIX`. The file must be a regular file owned by root and writable by nobody else;
+  per line: `shell EXECUTABLE CGROUP_PREFIX`; `%U` in the prefix stands for the caller's own user ID. The package trusts
+  `/usr/bin/rainbow-environment-manager` in `app.slice/rainbow-environment-manager.scope` of the user's own manager. The file must be a regular file owned by root and writable by nobody else;
   a missing file trusts nobody, and a file that is unsafe or has any malformed line is ignored whole (fail closed).
 - A caller matches a rule only when its executable is exactly the rule's, its cgroup is the rule's scope or below it, and
   it is not dumpable (the program called `prctl(PR_SET_DUMPABLE, 0)`, so other programs of the same user cannot attach to

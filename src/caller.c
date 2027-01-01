@@ -218,22 +218,46 @@ int rvd_caller_read_direct(int fd, rvd_caller *out)
     return read_peer(fd, out, 0);
 }
 
+/* A rule's scope with each %U replaced by the caller's user ID, so one packaged rule names every user's own scope
+ * (/user.slice/user-%U.slice/user@%U.service/...). Returns 0, or -1 when it does not fit. */
+static int expand_scope(const char *rule, unsigned uid, char *out, size_t size)
+{
+    size_t used = 0;
+    for (const char *p = rule; *p; p++) {
+        int n;
+        if (p[0] == '%' && p[1] == 'U') {
+            n = snprintf(out + used, size - used, "%u", uid);
+            p++;
+        } else {
+            n = snprintf(out + used, size - used, "%c", *p);
+        }
+        if (n < 0 || (size_t)n >= size - used) {
+            return -1;
+        }
+        used += (size_t)n;
+    }
+    return 0;
+}
+
 rvd_class rvd_classify(const rvd_caller *caller, const rvd_trust_rule *rules, size_t count)
 {
     if (caller->exe[0] == '\0' || caller->cgroup[0] == '\0') {
         return RVD_CLASS_UNKNOWN;
     }
     for (size_t i = 0; i < count; i++) {
-        size_t prefix = strlen(rules[i].cgroup_prefix);
+        char scope[512];
+        if (expand_scope(rules[i].cgroup_prefix, caller->uid, scope, sizeof scope) != 0) {
+            continue;
+        }
+        size_t prefix = strlen(scope);
         if (prefix == 0) {
             continue; /* an empty prefix would match everything: a rule must name a scope */
         }
         if (!rules[i].allow_dumpable && !caller->nondumpable) {
             continue; /* a dumpable process can be driven by any program of the same user */
         }
-        if (strcmp(caller->exe, rules[i].exe) == 0 && strncmp(caller->cgroup, rules[i].cgroup_prefix, prefix) == 0 &&
-            (rules[i].cgroup_prefix[prefix - 1] == '/' || caller->cgroup[prefix] == '\0' ||
-             caller->cgroup[prefix] == '/')) {
+        if (strcmp(caller->exe, rules[i].exe) == 0 && strncmp(caller->cgroup, scope, prefix) == 0 &&
+            (scope[prefix - 1] == '/' || caller->cgroup[prefix] == '\0' || caller->cgroup[prefix] == '/')) {
             return rules[i].klass;
         }
     }

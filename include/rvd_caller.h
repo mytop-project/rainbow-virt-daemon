@@ -22,7 +22,8 @@ typedef struct {
 
 /* One entry of the trust list: a program counts as `class` only when its executable is exactly `exe` AND its cgroup path
  * matches the named scope or a descendant at a slash boundary AND it is not dumpable. A trailing slash requires a
- * descendant. `allow_dumpable` exists for tests only; no packaged rule sets it. */
+ * descendant. %U in the scope stands for the caller's own user ID. `allow_dumpable` exists for tests only; no packaged
+ * rule sets it. */
 typedef struct {
     const char *exe;
     const char *cgroup_prefix;

@@ -97,6 +97,100 @@ static int read_all(int fd, void *data, size_t length)
     return 0;
 }
 
+static int is_one_of(const char *word, const char *const *list)
+{
+    for (; *list; list++) {
+        if (strcmp(word, *list) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The Kotlin client's own forms of the socket requests: an optional SOCKET path as the second word, and
+ * `--instance`, `--execution` and `--socket` options, turned into the daemon's words. Returns the number of words left
+ * in `out` (pointers into argv), or -1 when the form is not one of these. */
+static int kotlin_form(int count, char **words, const char **socket_path, char **out)
+{
+    static const char *const bare[] = {"info", "managed-container", "reload-inventory", "compartment-statuses", "compartments",
+                                       "providers", "host-capabilities", "libvirt-capabilities",
+                                       "libvirt-capabilities-system", NULL};
+    static const char *const pair[] = {"compartment-enter", "compartment-vm-config", NULL};
+    static const char *const preview[] = {"compartment-capabilities", "compartment-display", "compartment-console", NULL};
+    static const char *const lifecycle[] = {"compartment-start", "compartment-inspect", "compartment-stop", "compartment-pause",
+                                            "compartment-resume", NULL};
+    static const char *const engine[] = {"start", "inspect", "stop", NULL};
+    const char *command = words[0];
+    int n = 0;
+    out[n++] = words[0];
+    if (is_one_of(command, bare)) {
+        if (count > 2) {
+            return -1;
+        }
+        if (count == 2) {
+            *socket_path = words[1];
+        }
+        return n;
+    }
+    if (is_one_of(command, pair) || is_one_of(command, engine)) {
+        int want = is_one_of(command, engine) ? 2 : 3;
+        if (count != want && count != want + 1) {
+            return -1;
+        }
+        int at = 1;
+        if (count == want + 1) {
+            *socket_path = words[at++];
+        }
+        for (; at < count; at++) {
+            out[n++] = words[at];
+        }
+        return n;
+    }
+    int is_preview = is_one_of(command, preview), is_lifecycle = is_one_of(command, lifecycle);
+    if (is_preview || is_lifecycle) {
+        int end = count;
+        char *execution = NULL, *instance = NULL;
+        if (end >= 5 && strcmp(words[end - 2], "--execution") == 0) {
+            execution = words[end - 1];
+            end -= 2;
+        }
+        if (is_lifecycle && end >= 4 && strcmp(words[end - 2], "--instance") == 0) {
+            instance = words[end - 1];
+            end -= 2;
+        }
+        int positional = end; /* the command and the words after it */
+        if (is_preview ? (positional < 3 || positional > 4) : (positional < 2 || positional > 3)) {
+            return -1;
+        }
+        int at = 1;
+        if (positional == (is_preview ? 4 : 3)) {
+            *socket_path = words[at++];
+        }
+        for (; at < end; at++) {
+            out[n++] = words[at];
+        }
+        if (instance) {
+            out[n++] = instance;
+        }
+        if (execution) {
+            out[n++] = execution;
+        }
+        return n;
+    }
+    if (strcmp(command, "compartment-distrobox") == 0) {
+        int at = 1;
+        if (count > 2 && strcmp(words[1], "--socket") == 0) {
+            *socket_path = words[2];
+            at = 3;
+        }
+        for (; at < count; at++) {
+            out[n++] = words[at];
+        }
+        return n;
+    }
+    return -1;
+}
+
 static int ends_with(const char *text, const char *suffix)
 {
     size_t a = strlen(text), b = strlen(suffix);
@@ -153,9 +247,22 @@ int main(int argc, char **argv)
             ok = ok && append(request, &used, sizeof request, "]", 1) == 0;
         }
     } else {
-        for (int i = first + 1; ok && i < argc; i++) {
+        /* the Kotlin client's forms for socket requests become the daemon's words; anything else goes as written */
+        char *words[64];
+        const char *positional_socket = NULL;
+        int count = argc - first <= 64 ? kotlin_form(argc - first, argv + first, &positional_socket, words) : -1;
+        if (count < 0) {
+            count = 0;
+            for (int i = first; i < argc && count < 64; i++) {
+                words[count++] = argv[i];
+            }
+        }
+        if (positional_socket != NULL) {
+            snprintf(socket_path, sizeof socket_path, "%s", positional_socket);
+        }
+        for (int i = 1; ok && i < count; i++) {
             ok = append(request, &used, sizeof request, " ", 1) == 0 &&
-                 append(request, &used, sizeof request, argv[i], strlen(argv[i])) == 0;
+                 append(request, &used, sizeof request, words[i], strlen(words[i])) == 0;
         }
     }
     if (!ok) {

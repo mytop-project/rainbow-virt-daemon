@@ -53,6 +53,17 @@ int main(void)
     rvd_caller empty_rule = caller("/usr/libexec/lavender/empty-scope", "/anything");
     check(rvd_classify(&empty_rule, rules, count) == RVD_CLASS_UNKNOWN, "a rule without a scope never matches");
 
+    /* %U names the caller's own user ID, so one packaged rule covers every user */
+    const rvd_trust_rule per_user = {"/usr/bin/rainbow-environment-manager",
+                                     "/user.slice/user-%U.slice/user@%U.service/app.slice/rainbow-environment-manager.scope",
+                                     RVD_CLASS_SHELL, 0};
+    rvd_caller own = caller("/usr/bin/rainbow-environment-manager",
+                            "/user.slice/user-1000.slice/user@1000.service/app.slice/rainbow-environment-manager.scope");
+    check(rvd_classify(&own, &per_user, 1) == RVD_CLASS_SHELL, "%U matches the caller's own user ID");
+    rvd_caller other_user = caller(own.exe,
+                                   "/user.slice/user-1001.slice/user@1001.service/app.slice/rainbow-environment-manager.scope");
+    check(rvd_classify(&other_user, &per_user, 1) == RVD_CLASS_UNKNOWN, "%U never matches another user's scope");
+
     rvd_caller dumpable = good;
     dumpable.nondumpable = 0;
     check(rvd_classify(&dumpable, rules, count) == RVD_CLASS_UNKNOWN, "a dumpable process is not trusted");
